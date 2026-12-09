@@ -1,5 +1,5 @@
 diff --git a/gfx/layers/NativeLayerCA.h b/gfx/layers/NativeLayerCA.h
-index c7156fca6e5e..000c48666165 100644
+index c7156fc..8d17440 100644
 --- a/gfx/layers/NativeLayerCA.h
 +++ b/gfx/layers/NativeLayerCA.h
 @@ -10,6 +10,11 @@
@@ -28,7 +28,7 @@ index c7156fca6e5e..000c48666165 100644
  #endif
  
  namespace mozilla {
-@@ -143,6 +152,23 @@ class NativeLayerRootCA final : public NativeLayerRoot {
+@@ -143,6 +152,30 @@ class NativeLayerRootCA final : public NativeLayerRoot {
  
    bool AreOffMainThreadCommitsSuspended();
  
@@ -37,6 +37,13 @@ index c7156fca6e5e..000c48666165 100644
 +      float aBackingScale, uint32_t& aContextId);
 +  CFTypeRefPtr<IOSurfaceRef> Snapshot(const gfx::IntSize& aSize);
 +  void SetRemoteContextId(uint32_t aContextId);
++
++  // Reynard 120Hz (ReynardPlus port): GPU-process 120Hz keep-alive.
++  // Started once per process from CreateForRemoteContext; paused while the
++  // compositor is not observing vsync (scheme A: driven by
++  // CompositorVsyncScheduler::Observe/UnobserveVsync).
++  static void EnsureKeepAliveStarted();
++  static void SetCompositorVsyncActive(bool aActive);
 +
 +  void SetOnscreenCommitData(mozilla::ipc::ByteBuf&& aData,
 +                             UniqueMachSendRight&& aFence) override;
@@ -52,7 +59,7 @@ index c7156fca6e5e..000c48666165 100644
    void DumpLayerTreeToFile(const char* aPath,
                             const MutexAutoLock& aProofOfLock);
  
-@@ -157,6 +183,12 @@ class NativeLayerRootCA final : public NativeLayerRoot {
+@@ -157,6 +190,12 @@ class NativeLayerRootCA final : public NativeLayerRoot {
    void SetLayers(const nsTArray<RefPtr<NativeLayer>>& aLayers) override;
    UniquePtr<NativeLayerRootSnapshotter> CreateSnapshotter() override;
  
@@ -65,7 +72,7 @@ index c7156fca6e5e..000c48666165 100644
    void SetBackingScale(float aBackingScale);
    float BackingScale();
  
-@@ -214,7 +246,13 @@ class NativeLayerRootCA final : public NativeLayerRoot {
+@@ -214,7 +253,13 @@ class NativeLayerRootCA final : public NativeLayerRoot {
      RefPtr<NativeLayerRootCA> mLayerRoot;
    };
  
@@ -80,7 +87,7 @@ index c7156fca6e5e..000c48666165 100644
    CALayer* mOnscreenRootCALayer = nullptr;   // strong
    CALayer* mOffscreenRootCALayer = nullptr;  // strong
    NativeLayerRootSnapshotterCA* mWeakSnapshotter = nullptr;
-@@ -234,6 +272,16 @@ class NativeLayerRootCA final : public NativeLayerRoot {
+@@ -234,6 +279,16 @@ class NativeLayerRootCA final : public NativeLayerRoot {
    // opportunity.
    bool mCommitPending = false;
  
@@ -97,7 +104,7 @@ index c7156fca6e5e..000c48666165 100644
    // Updated by the layer's view's window to match the fullscreen state
    // of that window.
    bool mWindowIsFullscreen = false;
-@@ -443,6 +491,10 @@ class NativeLayerCA : public NativeLayer {
+@@ -443,6 +498,10 @@ class NativeLayerCA : public NativeLayer {
    bool ApplyChanges(WhichRepresentation aRepresentation, UpdateType aUpdate,
                      bool* aMustRebuild);
  

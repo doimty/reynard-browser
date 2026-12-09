@@ -1,18 +1,23 @@
 diff --git a/gfx/layers/NativeLayerCA.mm b/gfx/layers/NativeLayerCA.mm
-index 501bd256a47f..bd7d2ce2aea6 100644
+index 501bd25..f797b1c 100644
 --- a/gfx/layers/NativeLayerCA.mm
 +++ b/gfx/layers/NativeLayerCA.mm
-@@ -10,6 +10,9 @@
+@@ -10,9 +10,14 @@
  #  import <OpenGL/gl.h>
  #endif
  #import <AVFoundation/AVFoundation.h>
 +#ifdef MOZ_WIDGET_UIKIT
 +#  import <Metal/Metal.h>
++#  include <objc/message.h>
 +#endif
  #import <QuartzCore/QuartzCore.h>
  
  #include <algorithm>
-@@ -38,6 +41,22 @@ @interface CALayer (PrivateSetContentsOpaque)
++#include <atomic>
+ #include <fstream>
+ #include <utility>
+ 
+@@ -38,6 +43,105 @@
  - (void)setContentsOpaque:(BOOL)opaque;
  @end
  
@@ -30,16 +35,219 @@ index 501bd256a47f..bd7d2ce2aea6 100644
 +@interface CALayerHost : CALayer
 +@property(nonatomic) uint32_t contextId;
 +@end
++
++// Reynard 120Hz (ReynardPlus port): GPU-process 120Hz keep-alive state.
++// File scope (not inside namespace mozilla::layers): Objective-C
++// @interface/@implementation must live at global scope.
++@class Reynard120KeepAliveTarget;
++
++namespace {
++// Once-per-process guard; also the "is the keep-alive up" flag.
++std::atomic<bool> sR120KeepAliveStarted{false};
++// Latest compositor vsync state (scheme A). Default running: an unknown
++// state must never drop frames, only waste power.
++std::atomic<bool> sR120CompositorVsyncActive{true};
++// Generation counter: bumped on every state change so a stale 500ms pause
++// timer cannot pause a link that has since resumed.
++std::atomic<uint64_t> sR120VsyncGeneration{0};
++CADisplayLink* sR120KeepAliveLink = nil;  // keep-alive thread only
++// Atomic: read from the compositor thread (SetCompositorVsyncActive),
++// written once at creation.
++std::atomic<NSThread*> sR120KeepAliveThread{nullptr};
++std::atomic<Reynard120KeepAliveTarget*> sR120KeepAliveTarget{nullptr};
++}  // namespace
++
++// The keep-alive link's target. Its methods run on the keep-alive thread;
++// -tick: is intentionally empty: the link only exists to keep the GPU
++// process ticking at 120Hz.
++@interface Reynard120KeepAliveTarget : NSObject
++- (void)tick:(CADisplayLink*)aDisplayLink;
++- (void)runKeepAliveThread:(CADisplayLink*)aDisplayLink;
++- (void)scheduleIdlePause;
++- (void)applyIdlePause:(NSNumber*)aGeneration;
++- (void)resumeImmediately;
++@end
++
++@implementation Reynard120KeepAliveTarget
++
++- (void)tick:(CADisplayLink*)aDisplayLink {
++  // Intentionally empty.
++}
++
++- (void)runKeepAliveThread:(CADisplayLink*)aDisplayLink {
++  @autoreleasepool {
++    NSRunLoop* runLoop = [NSRunLoop currentRunLoop];
++    // Keep the run loop alive while the link is paused: without a port,
++    // -runMode:beforeDate: returns immediately when nothing fires and the
++    // thread spins.
++    [runLoop addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode];
++    [aDisplayLink addToRunLoop:runLoop forMode:NSDefaultRunLoopMode];
++
++    while (![[NSThread currentThread] isCancelled]) {
++      @autoreleasepool {
++        [runLoop runMode:NSDefaultRunLoopMode
++              beforeDate:[NSDate distantFuture]];
++      }
++    }
++  }
++}
++
++- (void)scheduleIdlePause {
++  // Runs on the keep-alive thread, so the delayed pause is scheduled on
++  // this thread's run loop.
++  uint64_t generation = sR120VsyncGeneration.load();
++  [self performSelector:@selector(applyIdlePause:)
++             withObject:@(generation)
++             afterDelay:0.5];
++}
++
++- (void)applyIdlePause:(NSNumber*)aGeneration {
++  // Only pause if nothing changed during the 500ms debounce window.
++  if (sR120VsyncGeneration.load() ==
++          [aGeneration unsignedLongLongValue] &&
++      !sR120CompositorVsyncActive.load()) {
++    sR120KeepAliveLink.paused = YES;
++  }
++}
++
++- (void)resumeImmediately {
++  [NSObject cancelPreviousPerformRequestsWithTarget:self
++                                         selector:@selector(applyIdlePause:)
++                                           object:nil];
++  sR120KeepAliveLink.paused = NO;
++}
++
++@end
 +#endif
 +
  namespace mozilla {
  namespace layers {
  
-@@ -150,6 +169,92 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -150,6 +254,217 @@ NativeLayerRootCA::CreateForCALayer(CALayer* aLayer) {
    return layerRoot.forget();
  }
  
 +#ifdef MOZ_WIDGET_UIKIT
++// Reynard 120Hz (ReynardPlus port): frame rate + high-frame-rate reason for
++// the current CATransaction. The range minimum is pinned at 120: with a
++// lower minimum the system may pick a lower rate. Both setters are private;
++// each is checked with respondsToSelector first and called dynamically.
++// iOS 15+ only for the range (CAFrameRateRange does not exist below 15).
++static void SetCurrentTransactionFrameRate120() {
++  struct Selectors {
++    SEL rangeSel;
++    SEL reasonSel;
++    BOOL hasRange;
++    BOOL hasReason;
++    Selectors()
++        : rangeSel(NSSelectorFromString(@"setFrameRateRange:")),
++          reasonSel(NSSelectorFromString(@"setHighFrameRateReason:")),
++          hasRange([CATransaction respondsToSelector:rangeSel]),
++          hasReason([CATransaction respondsToSelector:reasonSel]) {}
++  };
++  static const Selectors selectors;
++  @try {
++    if (@available(iOS 15.0, *)) {
++      if (selectors.hasRange) {
++        CAFrameRateRange range;
++        range.minimum = 120;
++        range.preferred = 120;
++        range.maximum = 120;
++        ((void (*)(id, SEL, CAFrameRateRange))objc_msgSend)(
++            [CATransaction class], selectors.rangeSel, range);
++      }
++    }
++    if (selectors.hasReason) {
++      ((void (*)(id, SEL, unsigned int))objc_msgSend)([CATransaction class],
++                                                      selectors.reasonSel, 1U);
++    }
++  } @catch (NSException* e) {
++  }
++}
++
++// Same 120Hz setup as the vsync link, for the keep-alive display link:
++// range 120/120/120 on iOS 15+, preferredFramesPerSecond 120 on iOS 13/14,
++// high-frame-rate reason 1 via both private setters
++// (respondsToSelector-checked).
++static void ConfigureKeepAliveDisplayLink(CADisplayLink* aDisplayLink) {
++  if (!aDisplayLink) {
++    return;
++  }
++  if (@available(iOS 15.0, *)) {
++    aDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
++  } else {
++    aDisplayLink.preferredFramesPerSecond = 120;
++  }
++  @try {
++    SEL single = NSSelectorFromString(@"setHighFrameRateReason:");
++    SEL multi = NSSelectorFromString(@"setHighFrameRateReasons:count:");
++    if ([aDisplayLink respondsToSelector:single]) {
++      ((void (*)(id, SEL, unsigned int))objc_msgSend)(aDisplayLink, single,
++                                                      1U);
++    }
++    if ([aDisplayLink respondsToSelector:multi]) {
++      unsigned int reasons[1] = {1U};
++      ((void (*)(id, SEL, const unsigned int*, NSUInteger))objc_msgSend)(
++          aDisplayLink, multi, reasons, (NSUInteger)1);
++    }
++  } @catch (NSException* e) {
++  }
++}
++
++/* static */ void NativeLayerRootCA::EnsureKeepAliveStarted() {
++  bool expected = false;
++  if (!sR120KeepAliveStarted.compare_exchange_strong(expected, true)) {
++    return;  // Already started (CreateForRemoteContext may run more than once).
++  }
++
++  sR120KeepAliveTarget.store([[Reynard120KeepAliveTarget alloc] init]);
++  sR120KeepAliveLink = [[CADisplayLink alloc]
++      initWithTarget:sR120KeepAliveTarget.load()
++            selector:@selector(tick:)];
++  ConfigureKeepAliveDisplayLink(sR120KeepAliveLink);
++  // If the compositor is already idle, start paused instead of running.
++  if (!sR120CompositorVsyncActive.load()) {
++    sR120KeepAliveLink.paused = YES;
++  }
++
++  NSThread* keepAliveThread = [[NSThread alloc]
++      initWithTarget:sR120KeepAliveTarget.load()
++            selector:@selector(runKeepAliveThread:)
++              object:sR120KeepAliveLink];
++  [keepAliveThread setName:@"Reynard120KeepAlive"];
++  [keepAliveThread setQualityOfService:NSQualityOfServiceUserInteractive];
++  sR120KeepAliveThread.store(keepAliveThread);
++  [keepAliveThread start];
++}
++
++/* static */ void NativeLayerRootCA::SetCompositorVsyncActive(bool aActive) {
++  bool previous = sR120CompositorVsyncActive.exchange(aActive);
++  if (previous == aActive) {
++    return;  // Dedup: only act on a real state change.
++  }
++  ++sR120VsyncGeneration;
++  NSThread* keepAliveThread = sR120KeepAliveThread.load();
++  if (!keepAliveThread) {
++    // Keep-alive not started yet (vsync observed before the first remote
++    // context). The state is recorded in the atomics; the link starts in
++    // the matching state when EnsureKeepAliveStarted runs.
++    return;
++  }
++  if (aActive) {
++    [sR120KeepAliveTarget.load()
++        performSelector:@selector(resumeImmediately)
++               onThread:keepAliveThread
++             withObject:nil
++          waitUntilDone:NO];
++  } else {
++    [sR120KeepAliveTarget.load()
++        performSelector:@selector(scheduleIdlePause)
++               onThread:keepAliveThread
++             withObject:nil
++          waitUntilDone:NO];
++  }
++}
++
 +/* static */ already_AddRefed<NativeLayerRootCA>
 +NativeLayerRootCA::CreateForRemoteContext(float aBackingScale,
 +                                          uint32_t& aContextId) {
@@ -56,6 +264,11 @@ index 501bd256a47f..bd7d2ce2aea6 100644
 +  RefPtr<NativeLayerRootCA> root = CreateForCALayer(context.layer);
 +  root->mHostedContext = [context retain];
 +  root->SetBackingScale(aBackingScale);
++  // Reynard 120Hz: start the GPU-process 120Hz keep-alive (once per
++  // process; a no-op after the first call). CreateForRemoteContext only
++  // runs in the GPU process: it creates the remote CAContext that the main
++  // app displays through CALayerHost.
++  EnsureKeepAliveStarted();
 +  return root.forget();
 +}
 +
@@ -128,7 +341,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  NativeLayerRootCA::NativeLayerRootCA(CALayer* aLayer)
      : mMutex("NativeLayerRootCA"), mOnscreenRootCALayer([aLayer retain]) {}
  
-@@ -166,6 +271,10 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -166,6 +481,10 @@ NativeLayerRootCA::~NativeLayerRootCA() {
  
    [mOnscreenRootCALayer release];
    [mOffscreenRootCALayer release];
@@ -139,7 +352,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  }
  
  already_AddRefed<NativeLayer> NativeLayerRootCA::CreateLayer(
-@@ -249,6 +358,15 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -249,6 +568,15 @@ void NativeLayerRootCA::SetLayers(
    }
  }
  
@@ -155,7 +368,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  void NativeLayerRootCA::SetBackingScale(float aBackingScale) {
    MutexAutoLock lock(mMutex);
  
-@@ -280,18 +398,45 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -280,18 +608,52 @@ bool NativeLayerRootCA::AreOffMainThreadCommitsSuspended() {
  }
  
  bool NativeLayerRootCA::CommitToScreen() {
@@ -187,6 +400,13 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  
 +#ifdef MOZ_WIDGET_UIKIT
 +  transaction.emplace();
++  if (mHostedContext) {
++    // Reynard 120Hz: tag this onscreen commit's transaction so the GPU
++    // process renders at 120Hz. mHostedContext is only set in the GPU
++    // process (CreateForRemoteContext); the main app takes the CALayerHost
++    // path and never tags here.
++    SetCurrentTransactionFrameRate120();
++  }
 +#endif
 +
    CommitRepresentation(WhichRepresentation::ONSCREEN, mOnscreenRootCALayer,
@@ -201,7 +421,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
    mCommitPending = false;
  
    if (StaticPrefs::gfx_webrender_debug_dump_native_layer_tree_to_file()) {
-@@ -325,6 +470,24 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -325,6 +687,24 @@ bool NativeLayerRootCA::CommitToScreen() {
      EmitTelemetryForVideoLowPower(videoLowPower);
    }
  
@@ -226,7 +446,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
    return true;
  }
  
-@@ -365,6 +528,23 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -365,6 +745,23 @@ void NativeLayerRootCA::CommitOffscreen(CALayer* aRootCALayer) {
    mMutatedOffscreenLayerStructure = false;
  }
  
@@ -250,7 +470,22 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  void NativeLayerRootCA::SetMutatedLayerStructure() {
    mMutatedOnscreenLayerStructure = true;
    mMutatedOffscreenLayerStructure = true;
-@@ -430,9 +610,40 @@ static void EmitTelemetryForVideoLowPower(VideoLowPowerType aVideoLowPower) {
+@@ -419,6 +816,14 @@ void NativeLayerRootCA::CommitRepresentation(
+   // the sublayers array - layers which are completely clipped out will return
+   // null from UndelyingCALayer.
+   AutoCATransaction transaction;
++#ifdef MOZ_WIDGET_UIKIT
++  if (aRepresentation == WhichRepresentation::ONSCREEN) {
++    // Reynard 120Hz: tag the onscreen commit's transaction (the outer
++    // transaction in CommitToScreen is tagged too, so the rate holds for
++    // the whole commit).
++    SetCurrentTransactionFrameRate120();
++  }
++#endif
+   NSMutableArray<CALayer*>* sublayers =
+       [NSMutableArray arrayWithCapacity:aSublayers.Length()];
+   bool mustRebuild = updateRequired == UpdateType::All;
+@@ -430,9 +835,40 @@ void NativeLayerRootCA::CommitRepresentation(
      }
    }
  
@@ -291,7 +526,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  }
  
  SnapshotterCADelegate::~SnapshotterCADelegate() = default;
-@@ -1533,6 +1744,14 @@ CGColorRef CGColorCreateForDeviceColor(const gfx::DeviceColor& aColor) {
+@@ -1533,6 +1969,14 @@ bool NativeLayerCA::ApplyChanges(WhichRepresentation aRepresentation,
    return updateSucceeded;
  }
  
@@ -306,7 +541,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
  CALayer* NativeLayerCA::UnderlyingCALayer(WhichRepresentation aRepresentation) {
    MutexAutoLock lock(mMutex);
    return GetRepresentation(aRepresentation).UnderlyingCALayer();
-@@ -1545,7 +1764,8 @@ CGColorRef CGColorCreateForDeviceColor(const gfx::DeviceColor& aColor) {
+@@ -1545,7 +1989,8 @@ bool NativeLayerCARepresentation::EnqueueSurface(IOSurfaceRef aSurfaceRef,
    AVSampleBufferDisplayLayer* videoLayer =
        (AVSampleBufferDisplayLayer*)mContentCALayer;
  
@@ -316,7 +551,7 @@ index 501bd256a47f..bd7d2ce2aea6 100644
      if (videoLayer.requiresFlushToResumeDecoding) {
        [videoLayer flush];
      }
-@@ -1651,6 +1871,11 @@ CGColorRef CGColorCreateForDeviceColor(const gfx::DeviceColor& aColor) {
+@@ -1651,6 +2096,11 @@ bool NativeLayerCARepresentation::EnqueueSurface(IOSurfaceRef aSurfaceRef,
    if (osValue != noErr) {
      MOZ_ASSERT(sampleBuffer == nullptr,
                 "Failed call shouldn't allocate memory.");

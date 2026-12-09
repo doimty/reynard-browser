@@ -22,11 +22,6 @@ on:
         required: false
         default: true
         type: boolean
-      build_jailbroken_ipa:
-        description: Build Jailbroken IPA
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -52,7 +47,6 @@ jobs:
         env:
           BUILD_NORMAL_IPA: ${{ inputs.build_normal_ipa }}
           BUILD_TROLLSTORE_TIPA: ${{ inputs.build_trollstore_tipa }}
-          BUILD_JAILBROKEN_IPA: ${{ inputs.build_jailbroken_ipa }}
         with:
           script: |
             const variants = [];
@@ -79,7 +73,7 @@ jobs:
   build:
     needs: prepare
     if: ${{ needs.prepare.outputs.should_build == 'true' }}
-    name: "${{ matrix.variant == 'standard' && 'Build Standard / TrollStore' || 'Build Jailbroken' }}"
+    name: "Build Standard / TrollStore"
     runs-on: macos-26
     timeout-minutes: 355
     strategy:
@@ -139,7 +133,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.mozbuild
-          key: buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
+          key: buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}-${{ hashFiles('patches/**') }}
           restore-keys: |
             buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-
 
@@ -165,6 +159,27 @@ jobs:
           MOZ_NOSPAM: "1"
         run: ./tools/development/build-gecko.sh ${{ matrix.build_args }}
 
+      # ReynardPlus (unsigned add-ons): the AddonSettings patch must have
+      # landed in the built module. Fail the build if either signature
+      # constant is not false exactly once, so a silently unpatched build
+      # can never ship as "unsigned add-ons allowed".
+      - name: Assert unsigned add-ons patch in built module
+        run: |
+          MODULE=$(find engine/firefox/obj-aarch64-apple-ios/dist -name AddonSettings.sys.mjs -path '*modules/addons/*' | head -n 1)
+          if [ -z "$MODULE" ]; then
+            echo "Built AddonSettings.sys.mjs not found under engine/firefox/obj-aarch64-apple-ios/dist (expected .../dist/bin/modules/addons/AddonSettings.sys.mjs)."
+            exit 1
+          fi
+          echo "Checking $MODULE"
+          for constant in REQUIRE_SIGNING LANGPACKS_REQUIRE_SIGNING; do
+            count=$(grep -c "makeConstant(\"$constant\", false)" "$MODULE" || true)
+            if [ "$count" != "1" ]; then
+              echo "FAIL: $constant is not false exactly once in $MODULE (found $count)."
+              exit 1
+            fi
+          done
+          echo "OK: both signature constants are false exactly once."
+
       - name: Build idevice support library
         run: ./tools/development/build-idevice.sh
 
@@ -182,10 +197,6 @@ jobs:
         if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa }}
         run: ./tools/release/create-ipa.sh --trollstore
 
-      - name: Create Jailbroken IPA
-        if: ${{ matrix.variant == 'nojemalloc' && inputs.build_jailbroken_ipa }}
-        run: ./tools/release/create-ipa.sh --jailbroken
-
       - name: Upload IPA
         if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa }}
         uses: actions/upload-artifact@v4
@@ -202,14 +213,6 @@ jobs:
           path: dist/Reynard-TrollStore.tipa
           if-no-files-found: error
 
-      - name: Upload Jailbroken IPA
-        if: ${{ matrix.variant == 'nojemalloc' && inputs.build_jailbroken_ipa }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: Reynard-Jailbroken.ipa
-          path: dist/Reynard-Jailbroken.ipa
-          if-no-files-found: error
-
       # Save dependency caches even when the build fails or times out, so
       # a timed-out run still warms the cache for the next attempt.
       # Best-effort: a save failure must never fail the whole job.
@@ -222,7 +225,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.mozbuild
-          key: buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
+          key: buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}-${{ hashFiles('patches/**') }}
 
       - name: Save idevice build cache
         if: always()

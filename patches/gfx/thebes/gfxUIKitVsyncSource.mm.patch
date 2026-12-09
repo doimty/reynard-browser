@@ -1,9 +1,9 @@
 diff --git a/gfx/thebes/gfxUIKitVsyncSource.mm b/gfx/thebes/gfxUIKitVsyncSource.mm
 new file mode 100644
-index 000000000000..44917704b733
+index 0000000..77c1cc9
 --- /dev/null
 +++ b/gfx/thebes/gfxUIKitVsyncSource.mm
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,352 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -27,6 +27,7 @@ index 000000000000..44917704b733
 +#import <UIKit/UIScreen.h>
 +
 +#include <mach/mach_time.h>
++#include <objc/message.h>
 +#include <algorithm>
 +#include <cmath>
 +
@@ -56,6 +57,30 @@ index 000000000000..44917704b733
 +static NSInteger MaxFPS(UIScreen* aScreen) {
 +  return std::max(static_cast<NSInteger>([aScreen maximumFramesPerSecond]),
 +                  kMinFPS);
++}
++
++// Reynard 120Hz (ReynardPlus port): ask the system for high-frame-rate
++// treatment (reason 1) through both private CADisplayLink setters. Each is
++// checked with respondsToSelector first; a missing selector is skipped.
++// The reason alone does not raise the rate; it accompanies the 120Hz range.
++static void SetDisplayLinkHighFrameRateReason(CADisplayLink* aDisplayLink) {
++  if (!aDisplayLink) {
++    return;
++  }
++  @try {
++    SEL single = NSSelectorFromString(@"setHighFrameRateReason:");
++    SEL multi = NSSelectorFromString(@"setHighFrameRateReasons:count:");
++    if ([aDisplayLink respondsToSelector:single]) {
++      ((void (*)(id, SEL, unsigned int))objc_msgSend)(aDisplayLink, single,
++                                                      1U);
++    }
++    if ([aDisplayLink respondsToSelector:multi]) {
++      unsigned int reasons[1] = {1U};
++      ((void (*)(id, SEL, const unsigned int*, NSUInteger))objc_msgSend)(
++          aDisplayLink, multi, reasons, (NSUInteger)1);
++    }
++  } @catch (NSException* e) {
++  }
 +}
 +
 +static TimeStamp TimeStampFromCASeconds(CFTimeInterval aSeconds) {
@@ -237,12 +262,19 @@ index 000000000000..44917704b733
 +
 +    mMaxFPS = MaxFPS(screen);
 +
++    // Reynard 120Hz (ReynardPlus port): pin Gecko's vsync link at 120Hz.
++    // The range minimum is pinned at 120 too: with a lower minimum the
++    // system may pick a lower rate. iOS 13/14 have no frame-rate-range API,
++    // so they fall back to preferredFramesPerSecond. On a 60Hz display the
++    // system clamps the request to the display's maximum.
++    // MaxFPS/SetVsyncRateForScreen are intentionally unchanged: they drive
++    // the compositor vsync-rate timing and already yield 120 on ProMotion.
 +    if (@available(iOS 15.0, *)) {
-+      mDisplayLink.preferredFrameRateRange =
-+          CAFrameRateRangeMake(kMinFPS, mMaxFPS, mMaxFPS);
++      mDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
 +    } else {
-+      mDisplayLink.preferredFramesPerSecond = mMaxFPS;
++      mDisplayLink.preferredFramesPerSecond = 120;
 +    }
++    SetDisplayLinkHighFrameRateReason(mDisplayLink);
 +  }
 +
 +  void SetVsyncRateForScreen(UIScreen* aScreen) {

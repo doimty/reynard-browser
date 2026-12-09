@@ -21,7 +21,6 @@ jobs:
       checkout_ref: ${{ github.event_name == 'push' && github.sha || inputs.tag }}
       build_normal_ipa: true
       build_trollstore_tipa: true
-      build_jailbroken_ipa: true
 
   release:
     name: Create release
@@ -46,4 +45,3 @@ jobs:
           files: |
             dist/Reynard.ipa
             dist/Reynard-TrollStore.tipa
-            dist/Reynard-Jailbroken.ipa

@@ -1,8 +1,18 @@
 diff --git a/gfx/layers/ipc/CompositorVsyncScheduler.cpp b/gfx/layers/ipc/CompositorVsyncScheduler.cpp
-index 331c4531da7b..11058ae82159 100644
+index 331c453..51f9e25 100644
 --- a/gfx/layers/ipc/CompositorVsyncScheduler.cpp
 +++ b/gfx/layers/ipc/CompositorVsyncScheduler.cpp
-@@ -184,7 +184,9 @@ void CompositorVsyncScheduler::NotifyVsync(const VsyncEvent& aVsync) {
+@@ -35,6 +35,9 @@
+ #endif
+ #include "VRManager.h"
+ #include "mozilla/widget/CompositorWidget.h"
++#ifdef MOZ_WIDGET_UIKIT
++#  include "mozilla/layers/NativeLayerCA.h"
++#endif
+ 
+ namespace mozilla {
+ 
+@@ -184,7 +187,9 @@ void CompositorVsyncScheduler::NotifyVsync(const VsyncEvent& aVsync) {
    {
      MOZ_ASSERT_IF(XRE_IsParentProcess(),
                    !CompositorThreadHolder::IsInCompositorThread());
@@ -12,3 +22,25 @@ index 331c4531da7b..11058ae82159 100644
    }
  
    MOZ_ASSERT_IF(XRE_GetProcessType() == GeckoProcessType_GPU,
+@@ -326,12 +331,21 @@ void CompositorVsyncScheduler::ObserveVsync() {
+   MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+   mWidget->ObserveVsync(mVsyncObserver);
+   mIsObservingVsync = true;
++#ifdef MOZ_WIDGET_UIKIT
++  // Reynard 120Hz (scheme A): the GPU process's keep-alive display link
++  // runs while the compositor observes vsync. In the main app this is a
++  // no-op: the keep-alive thread only exists in the GPU process.
++  NativeLayerRootCA::SetCompositorVsyncActive(true);
++#endif
+ }
+ 
+ void CompositorVsyncScheduler::UnobserveVsync() {
+   MOZ_RELEASE_ASSERT(CompositorThreadHolder::IsInCompositorThread());
+   mWidget->ObserveVsync(nullptr);
+   mIsObservingVsync = false;
++#ifdef MOZ_WIDGET_UIKIT
++  NativeLayerRootCA::SetCompositorVsyncActive(false);
++#endif
+ }
+ 
+ void CompositorVsyncScheduler::DispatchVREvents(TimeStamp aVsyncTimestamp) {

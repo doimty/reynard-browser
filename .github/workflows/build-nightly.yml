@@ -15,11 +15,6 @@ on:
         required: false
         default: true
         type: boolean
-      build_jailbroken_ipa:
-        description: Build Jailbroken IPA
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
@@ -32,4 +27,3 @@ jobs:
       nightly: true
       build_normal_ipa: ${{ github.event_name == 'schedule' || inputs.build_normal_ipa }}
       build_trollstore_tipa: ${{ github.event_name == 'schedule' || inputs.build_trollstore_tipa }}
-      build_jailbroken_ipa: ${{ github.event_name == 'schedule' || inputs.build_jailbroken_ipa }}

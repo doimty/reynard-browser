@@ -1,8 +1,23 @@
 diff --git a/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs b/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs
-index 09bb0adc9717..ddb88717efc9 100644
+index 09bb0ad..ebfccdc 100644
 --- a/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs
 +++ b/toolkit/mozapps/extensions/internal/AddonSettings.sys.mjs
-@@ -68,17 +68,12 @@ XPCOMUtils.defineLazyPreferenceGetter(
+@@ -30,8 +30,12 @@ function makeConstant(name, value) {
+ }
+ 
+ if (AppConstants.MOZ_REQUIRE_SIGNING && !Cu.isInAutomation) {
+-  makeConstant("REQUIRE_SIGNING", true);
+-  makeConstant("LANGPACKS_REQUIRE_SIGNING", true);
++  // ReynardPlus (unsigned add-ons, default on): signing is not required.
++  // MOZ_REQUIRE_SIGNING is true for this build (161.0.1 release, not ESR),
++  // so this branch runs and these constants decide it. The matching prefs
++  // in mobile.js are the fallback for the else branch.
++  makeConstant("REQUIRE_SIGNING", false);
++  makeConstant("LANGPACKS_REQUIRE_SIGNING", false);
+ } else {
+   XPCOMUtils.defineLazyPreferenceGetter(
+     AddonSettings,
+@@ -68,17 +72,12 @@ XPCOMUtils.defineLazyPreferenceGetter(
      !AppConstants.MOZ_APP_VERSION_DISPLAY.endsWith("esr")
  );
  
