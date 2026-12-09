@@ -1,5 +1,10 @@
 name: Build Reynard
 
+# workflow_dispatch is broken for this repo right now (API returns 422
+# "Actions has been disabled for this repository" even though Actions is
+# enabled and the workflows are active), so a push trigger is the way to
+# start a build. Scoped to this branch only. Every push builds standard
+# (normal IPA + TrollStore TIPA) and warms the sccache.
 on:
   workflow_call:
     inputs:
@@ -22,6 +27,9 @@ on:
         required: false
         default: true
         type: boolean
+  push:
+    branches:
+      - zh-hans/upstream-main
 
 permissions:
   contents: read
@@ -44,9 +52,11 @@ jobs:
       - name: Select matrix
         id: matrix
         uses: actions/github-script@v9
+        # On a push trigger there are no workflow_call inputs; default both
+        # variants to true (inputs.X != false is true when X is null).
         env:
-          BUILD_NORMAL_IPA: ${{ inputs.build_normal_ipa }}
-          BUILD_TROLLSTORE_TIPA: ${{ inputs.build_trollstore_tipa }}
+          BUILD_NORMAL_IPA: ${{ inputs.build_normal_ipa != false }}
+          BUILD_TROLLSTORE_TIPA: ${{ inputs.build_trollstore_tipa != false }}
         with:
           script: |
             const variants = [];
@@ -89,7 +99,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_ref }}
+          ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: 0
           submodules: false
 
@@ -190,15 +200,15 @@ jobs:
         run: ./tools/release/build-app.sh --no-signing ${{ inputs.nightly && '--nightly' || '' }}
 
       - name: Create IPA
-        if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa }}
+        if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa != false }}
         run: ./tools/release/create-ipa.sh
 
       - name: Create TrollStore TIPA
-        if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa }}
+        if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa != false }}
         run: ./tools/release/create-ipa.sh --trollstore
 
       - name: Upload IPA
-        if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa }}
+        if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa != false }}
         uses: actions/upload-artifact@v4
         with:
           name: Reynard.ipa
@@ -206,7 +216,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload TrollStore TIPA
-        if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa }}
+        if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa != false }}
         uses: actions/upload-artifact@v4
         with:
           name: Reynard-TrollStore.tipa
