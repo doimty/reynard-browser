@@ -55,7 +55,7 @@ def build_versions(api_root: str, asset_name: str, releases: list[dict]) -> list
 	return versions
 
 def main() -> None:
-	api_root = "https://api.github.com/repos/minh-ton/reynard-browser"
+	api_root = "https://api.github.com/repos/doimty/reynard-browser"
 	source_path = Path(__file__).with_name("source.json")
 	asset_name = "Reynard.ipa"
 
