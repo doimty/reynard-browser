@@ -31,9 +31,15 @@ on:
 permissions:
   contents: read
 
+# Do not cancel an in-progress build when a new run is triggered on the
+# same ref: a warming run must be allowed to finish so its sccache entries
+# are saved. A new run queues instead of interrupting the current one.
+concurrency:
+  group: reynard-build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
-    if: ${{ github.repository_owner == 'minh-ton' }}
     name: Select build variants
     runs-on: ubuntu-latest
     outputs:
@@ -62,15 +68,10 @@ jobs:
               });
             }
 
-            if (
-              process.env.BUILD_JAILBROKEN_IPA === 'true'
-            ) {
-              variants.push({
-                variant: 'nojemalloc',
-                build_args: '--disable-jemalloc --use-sccache --auto-clobber',
-                sccache_namespace: 'nojemalloc',
-              });
-            }
+            // NOTE: nojemalloc (Jailbroken) variant temporarily disabled.
+            // Build standard first to warm the sccache, then re-add it
+            // (serially, with its own sccache namespace) once standard
+            // is stable.
 
             core.setOutput('matrix', JSON.stringify({ include: variants }));
             core.setOutput('should_build', String(variants.length > 0));
@@ -80,6 +81,7 @@ jobs:
     if: ${{ needs.prepare.outputs.should_build == 'true' }}
     name: "${{ matrix.variant == 'standard' && 'Build Standard / TrollStore' || 'Build Jailbroken' }}"
     runs-on: macos-26
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -131,7 +133,7 @@ jobs:
         run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
       - name: Restore Gecko dependency cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -142,7 +144,7 @@ jobs:
             buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-
 
       - name: Restore idevice build cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             support/idevice/target
@@ -155,6 +157,7 @@ jobs:
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Build Gecko
+        timeout-minutes: 300
         env:
           CC: clang
           CXX: clang++
@@ -206,3 +209,31 @@ jobs:
           name: Reynard-Jailbroken.ipa
           path: dist/Reynard-Jailbroken.ipa
           if-no-files-found: error
+
+      # Save dependency caches even when the build fails or times out, so
+      # a timed-out run still warms the cache for the next attempt.
+      # Best-effort: a save failure must never fail the whole job.
+      - name: Save Gecko dependency cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.mozbuild
+          key: buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
+
+      - name: Save idevice build cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            support/idevice/target
+            browser/Reynard/JIT/RPPairing/libidevice_ffi.a
+          key: buildcache-idevice-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('support/idevice/Cargo.lock', 'support/idevice/Cargo.toml', 'tools/development/build-idevice.sh') }}
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
