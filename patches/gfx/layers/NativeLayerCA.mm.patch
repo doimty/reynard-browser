@@ -123,7 +123,7 @@ index 501bd25..f797b1c 100644
  namespace mozilla {
  namespace layers {
  
-@@ -150,6 +254,217 @@ NativeLayerRootCA::CreateForCALayer(CALayer* aLayer) {
+@@ -150,6 +254,216 @@ NativeLayerRootCA::CreateForCALayer(CALayer* aLayer) {
    return layerRoot.forget();
  }
  
@@ -201,9 +201,8 @@ index 501bd25..f797b1c 100644
 +  }
 +
 +  sR120KeepAliveTarget.store([[Reynard120KeepAliveTarget alloc] init]);
-+  sR120KeepAliveLink = [[CADisplayLink alloc]
-+      initWithTarget:sR120KeepAliveTarget.load()
-+            selector:@selector(tick:)];
++  sR120KeepAliveLink = [[CADisplayLink displayLinkWithTarget:sR120KeepAliveTarget.load()
++                                                  selector:@selector(tick:)] retain];
 +  ConfigureKeepAliveDisplayLink(sR120KeepAliveLink);
 +  // If the compositor is already idle, start paused instead of running.
 +  if (!sR120CompositorVsyncActive.load()) {
