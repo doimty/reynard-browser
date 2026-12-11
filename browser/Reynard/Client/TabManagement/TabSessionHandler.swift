@@ -255,6 +255,7 @@ extension TabSessionHandler: ContentDelegate {
             return
         }
         
+        tabManager.clearRestorationThumbnail(of: tab)
         tabManager.notifyUpdate(for: tab, reason: .firstContentfulPaint)
     }
     
@@ -341,15 +342,9 @@ extension TabSessionHandler: NavigationDelegate {
         if let url {
             sessionManager.updateSettings(of: session, for: url, tabID: tab.id)
             permissionCoordinator.restorePermissions(for: session, at: url)
-            
-            if let currentURL = tab.url,
-               currentURL != url,
-               tab.state.preparedNavigationThumbnailURL != currentURL {
-                tabManager.requestHistoryThumbnail(for: tab, url: currentURL)
-            }
+            tabManager.thumbnails.locationWillChange(in: tab, to: url)
         }
         
-        tab.state.preparedNavigationThumbnailURL = nil
         tab.url = url
         tab.state.committedEngineURL = engineURL
         tab.state.displayedHistoryEntry = tab.state.matchingHistoryEntry
@@ -539,7 +534,6 @@ extension TabSessionHandler: ProgressDelegate {
         
         tab.state.loadingState = .idle
         tabManager.notifyUpdate(for: tab, reason: .loading)
-        tabManager.notifyUpdate(for: tab, reason: .thumbnail)
         tabManager.notifyFinishedLoading(session)
     }
     

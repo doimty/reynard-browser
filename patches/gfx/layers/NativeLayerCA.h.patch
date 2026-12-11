@@ -1,5 +1,5 @@
 diff --git a/gfx/layers/NativeLayerCA.h b/gfx/layers/NativeLayerCA.h
-index 1929953d2872..ed2a6a088f4d 100644
+index 1929953d2872..8e3a7a3666b4 100644
 --- a/gfx/layers/NativeLayerCA.h
 +++ b/gfx/layers/NativeLayerCA.h
 @@ -10,6 +10,11 @@
@@ -35,7 +35,7 @@ index 1929953d2872..ed2a6a088f4d 100644
 +#ifdef MOZ_WIDGET_UIKIT
 +  static already_AddRefed<NativeLayerRootCA> CreateForRemoteContext(
 +      float aBackingScale, uint32_t& aContextId);
-+  CFTypeRefPtr<IOSurfaceRef> Snapshot(const gfx::IntSize& aSize);
++  CFTypeRefPtr<IOSurfaceRef> Snapshot(const gfx::IntSize& aSize, float aScale);
 +  void SetRemoteContextId(uint32_t aContextId);
 +
 +  // Reynard 120Hz (ReynardPlus port): GPU-process 120Hz keep-alive.
@@ -72,7 +72,7 @@ index 1929953d2872..ed2a6a088f4d 100644
    void SetBackingScale(float aBackingScale);
    float BackingScale();
  
-@@ -211,7 +243,13 @@ class NativeLayerRootCA final : public NativeLayerRoot {
+@@ -211,7 +250,13 @@ class NativeLayerRootCA final : public NativeLayerRoot {
      RefPtr<NativeLayerRootCA> mLayerRoot;
    };
  
@@ -87,7 +87,7 @@ index 1929953d2872..ed2a6a088f4d 100644
    CALayer* mOnscreenRootCALayer = nullptr;   // strong
    CALayer* mOffscreenRootCALayer = nullptr;  // strong
    NativeLayerRootSnapshotterCA* mWeakSnapshotter = nullptr;
-@@ -231,6 +269,16 @@ class NativeLayerRootCA final : public NativeLayerRoot {
+@@ -231,6 +276,16 @@ class NativeLayerRootCA final : public NativeLayerRoot {
    // opportunity.
    bool mCommitPending = false;
  
@@ -104,7 +104,7 @@ index 1929953d2872..ed2a6a088f4d 100644
    // Updated by the layer's view's window to match the fullscreen state
    // of that window.
    bool mWindowIsFullscreen = false;
-@@ -440,6 +488,10 @@ class NativeLayerCA : public NativeLayer {
+@@ -440,6 +495,10 @@ class NativeLayerCA : public NativeLayer {
    bool ApplyChanges(WhichRepresentation aRepresentation, UpdateType aUpdate,
                      bool* aMustRebuild);
  

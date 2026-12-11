@@ -12,8 +12,7 @@ protocol TabOverviewDataSource: TabListSource {
     func closeTab(at index: Int, mode: TabMode)
     func moveTab(from sourceIndex: Int, to destinationIndex: Int, mode: TabMode)
     func moveTab(withID tabID: UUID, to destinationIndex: Int)
-    @discardableResult
-    func captureThumbnail(forTabAt index: Int, mode: TabMode) -> UIImage?
+    func captureThumbnail(forTabAt index: Int, mode: TabMode)
 }
 
 protocol TabOverviewDelegate: AnyObject {
@@ -272,13 +271,13 @@ final class TabOverview: UIView {
         collection.itemIndex(forTabAt: index)
     }
     
-    func prepareDismissSelection(to index: Int, mode: TabMode, previewImage: UIImage?) {
-        presentation.prepareDismissSelection(to: index, mode: mode, previewImage: previewImage)
+    func prepareDismissSelection(to index: Int, mode: TabMode) {
+        presentation.prepareDismissSelection(to: index, mode: mode)
     }
     
     func prepareDismissSelectionForCurrentTab() {
         guard let dataSource else { return }
-        presentation.prepareDismissSelection(to: dataSource.selectedTabIndex, mode: dataSource.selectedTabMode, previewImage: nil)
+        presentation.prepareDismissSelection(to: dataSource.selectedTabIndex, mode: dataSource.selectedTabMode)
     }
     
     // MARK: - View Setup
