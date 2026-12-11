@@ -64,9 +64,14 @@ jobs:
   app-standard:
     name: Package Reynard.ipa and Reynard-TrollStore.tipa
     needs: [gecko-standard-1, gecko-standard-2, gecko-standard-3]
-    if: ${{ !cancelled() && !failure() }}
+    # always() so packaging still runs when Gecko finishes in stage 1
+    # and stages 2/3 are skipped (no checkpoint); !failure()/!cancelled()
+    # still stop it after a real failure or cancellation.
+    if: ${{ always() && !cancelled() && !failure() }}
     uses: ./.github/workflows/build-app.yml
     with:
       checkout_ref: ${{ inputs.checkout_ref || github.sha }}
-      nightly: ${{ inputs.nightly }}
+      # On a push trigger there are no workflow_call inputs, so
+      # inputs.nightly is empty; build-app.yml requires a boolean.
+      nightly: ${{ inputs.nightly || false }}
       variant: standard
