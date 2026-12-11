@@ -1,29 +1,24 @@
 name: Build Nightly
 
 on:
+  # Keep the fork's daily schedule instead of upstream's 12-hour one:
+  # upstream gates this job on repository_owner == 'minh-ton', which this
+  # fork removes so its own nightly can run.
   schedule:
     - cron: '0 18 * * *'
   workflow_dispatch:
-    inputs:
-      build_normal_ipa:
-        description: Build normal IPA
-        required: false
-        default: true
-        type: boolean
-      build_trollstore_tipa:
-        description: Build TrollStore TIPA
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Build nightly packages
     uses: ./.github/workflows/build.yml
     with:
       checkout_ref: ${{ github.sha }}
       nightly: true
-      build_normal_ipa: ${{ github.event_name == 'schedule' || inputs.build_normal_ipa }}
-      build_trollstore_tipa: ${{ github.event_name == 'schedule' || inputs.build_trollstore_tipa }}
