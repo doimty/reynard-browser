@@ -1,22 +1,38 @@
 diff --git a/gfx/layers/ipc/CompositorBridgeParent.cpp b/gfx/layers/ipc/CompositorBridgeParent.cpp
-index 236396830191..10fae0bb3084 100644
+index a403ee536af7..4fa0deacef7a 100644
 --- a/gfx/layers/ipc/CompositorBridgeParent.cpp
 +++ b/gfx/layers/ipc/CompositorBridgeParent.cpp
-@@ -1494,7 +1494,7 @@ CompositorBridgeParent::AllocPCompositorWidgetParent(
+@@ -844,10 +844,12 @@ void CompositorBridgeParent::SetConfirmedTargetAPZC(
+   mApzUpdater->RunOnUpdaterThread(aLayersId, task.forget());
+ }
+ 
+-void CompositorBridgeParent::SetFixedLayerMargins(ScreenIntCoord aTop,
+-                                                  ScreenIntCoord aBottom) {
++void CompositorBridgeParent::SetFixedLayerMargins(
++    ScreenIntCoord aTop, ScreenIntCoord aBottom, ScreenIntCoord aTopInset,
++    ScreenIntCoord aBottomInset, ScreenIntCoord aObscuredBottomInset) {
+   if (mApzcTreeManager) {
+-    mApzcTreeManager->SetFixedLayerMargins(aTop, aBottom);
++    mApzcTreeManager->SetFixedLayerMargins(aTop, aBottom, aTopInset,
++                                           aBottomInset, aObscuredBottomInset);
+   }
+ 
+   ScheduleComposition(wr::RenderReasons::RESIZE);
+@@ -1643,7 +1645,7 @@ CompositorBridgeParent::AllocPCompositorWidgetParent(
  #endif
  }
  
--#ifdef XP_MACOSX
-+#if defined(XP_MACOSX) || defined(XP_IOS)
+-#if defined(XP_MACOSX) || defined(MOZ_WAYLAND)
++#if defined(XP_DARWIN) || defined(MOZ_WAYLAND)
  mozilla::ipc::IPCResult
  CompositorBridgeParent::RecvPCompositorWidgetConstructor(
      PCompositorWidgetParent* actor, CompositorWidgetInitData&& aInitData) {
-@@ -1503,6 +1503,8 @@ CompositorBridgeParent::RecvPCompositorWidgetConstructor(
+@@ -1651,7 +1653,7 @@ CompositorBridgeParent::RecvPCompositorWidgetConstructor(
+       CompositorWidgetInitData::THeadlessCompositorWidgetInitData) {
+     return IPC_OK();
+   }
+-  // macOS and Wayland compositors require an extra step to pass aInitData
++  // Apple and Wayland compositors require an extra step to pass aInitData
    // with move semantics, because IPDL can't generate move semantics
-   // in the constructor. The macOS-specific aInitData contains an
-   // Endpoint, so it *must* use move semantics.
-+
-+  // REYNARD: Let iOS use this compositor init data as well.
-   auto* widget = static_cast<widget::CompositorWidgetParent*>(actor);
-   widget->Init(std::move(aInitData));
-   return IPC_OK();
+   // in the constructor. These platform-specific aInitData contain an
+   // Endpoint, so they *must* use move semantics.

@@ -6,10 +6,10 @@
 //
 
 #import "JITEnabler.h"
+#import "JITErrors.h"
 #import "JITSupport.h"
 #import "JITUtils.h"
-#import "TSRoot.h"
-#import "TSUtils.h"
+#import "Utils.h"
 #include <sys/stat.h>
 #include <errno.h>
 
@@ -18,8 +18,10 @@
 @property(nonatomic, assign) DeviceProvider *sharedProvider;
 @property(nonatomic, strong) dispatch_queue_t providerQueue;
 @property(nonatomic, assign) BOOL didEnsureDDIMounted;
+@property(nonatomic, copy) NSString *jitHelper;
 
 - (DeviceProvider *)getProvider:(NSError **)error;
+- (void)resolveJITHelper;
 
 @end
 
@@ -38,43 +40,70 @@
     self = [super init];
     if (self) {
         _sharedProvider = NULL;
-        _providerQueue = dispatch_queue_create("me.minh-ton.jit.enabler.provider", DISPATCH_QUEUE_SERIAL);
+        _providerQueue = dispatch_queue_create("com.minh-ton.Reynard.JITEnabler.ProviderQueue", DISPATCH_QUEUE_SERIAL);
         _didEnsureDDIMounted = NO;
+        [self resolveJITHelper];
     }
     return self;
 }
 
-- (BOOL)enableJITForPID:(int32_t)pid hasTXM26:(BOOL)hasTXM26 error:(NSError **)error {
-    // TrollStore or jailbroken devices
-    if (getEntitlementValue(@"com.apple.private.security.no-sandbox")) {
-        NSBundle *bundle = NSBundle.mainBundle;
-        NSString *helperPath = [bundle.bundlePath stringByAppendingPathComponent:@"ptrace_jit"];
-        if (![[NSFileManager defaultManager] fileExistsAtPath:helperPath]) {
-            NSString *resourceCandidate = [bundle.resourcePath stringByAppendingPathComponent:@"ptrace_jit"];
-            if ([[NSFileManager defaultManager] fileExistsAtPath:resourceCandidate]) helperPath = resourceCandidate;
-        }
-        if (![[NSFileManager defaultManager] fileExistsAtPath:helperPath]) {
-            NSURL *auxURL = [bundle URLForAuxiliaryExecutable:@"ptrace_jit"];
-            if (auxURL.path.length > 0) helperPath = auxURL.path;
+- (void)resolveJITHelper {
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSFileManager *fileManager = NSFileManager.defaultManager;
+    NSArray<NSString *> *helperNames = @[@"ts_ptrace_jit", @"jb_ptrace_jit"];
+    NSString *helperName = helperNames.firstObject;
+    NSString *helperPath = [bundle.bundlePath stringByAppendingPathComponent:helperName];
+    
+    for (NSString *candidateName in helperNames) {
+        NSString *bundleCandidate = [bundle.bundlePath stringByAppendingPathComponent:candidateName];
+        if ([fileManager fileExistsAtPath:bundleCandidate]) {
+            helperName = candidateName;
+            helperPath = bundleCandidate;
+            break;
         }
         
-        int result = spawnRoot(helperPath, @[[NSString stringWithFormat:@"%d", pid]]);
-        logger([NSString stringWithFormat:@"ptrace_jit result %d", result]);
+        NSString *resourceCandidate = [bundle.resourcePath stringByAppendingPathComponent:candidateName];
+        if ([fileManager fileExistsAtPath:resourceCandidate]) {
+            helperName = candidateName;
+            helperPath = resourceCandidate;
+            break;
+        }
+        
+        NSURL *auxURL = [bundle URLForAuxiliaryExecutable:candidateName];
+        if (auxURL.path.length > 0 && [fileManager fileExistsAtPath:auxURL.path]) {
+            helperName = candidateName;
+            helperPath = auxURL.path;
+            break;
+        }
+    }
+    
+    self.jitHelper = helperPath;
+}
+
+- (BOOL)enableJITForPID:(int32_t)pid hasTXMSupport:(BOOL)hasTXMSupport error:(NSError **)error {
+    // TrollStore or jailbroken devices
+    if (getEntitlementValue(@"com.apple.private.security.no-sandbox")) {
+        NSString *jitHelper = self.jitHelper;
+        NSString *helperName = jitHelper.lastPathComponent;
+        NSFileManager *fileManager = NSFileManager.defaultManager;
+        
+        int result = spawnRoot(jitHelper, @[[NSString stringWithFormat:@"%d", pid]]);
+        logger([NSString stringWithFormat:@"%@ result %d", helperName, result]);
         
         if (result != 0 && result != EACCES && result != ENOENT && result != ENOEXEC && result != 126 && result != 127) {
             // keep existing behavior for non-permission failures
         } else if (result == EACCES || result == ENOENT || result == ENOEXEC || result == 126 || result == 127) {
-            NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ptrace_jit"];
+            NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:helperName];
             NSError *copyError = nil;
-            [[NSFileManager defaultManager] removeItemAtPath:tempPath error:nil];
-            if ([[NSFileManager defaultManager] copyItemAtPath:helperPath toPath:tempPath error:&copyError]) {
+            [fileManager removeItemAtPath:tempPath error:nil];
+            if ([fileManager copyItemAtPath:jitHelper toPath:tempPath error:&copyError]) {
                 chmod(tempPath.UTF8String, 0755);
-                if ([[NSFileManager defaultManager] isExecutableFileAtPath:tempPath]) {
-                    logger([NSString stringWithFormat:@"Retrying ptrace_jit from temp path %@", tempPath]);
+                if ([fileManager isExecutableFileAtPath:tempPath]) {
+                    logger([NSString stringWithFormat:@"Retrying %@ from temp path %@", helperName, tempPath]);
                     result = spawnRoot(tempPath, @[[NSString stringWithFormat:@"%d", pid]]);
                 }
             } else {
-                logger([NSString stringWithFormat:@"Failed to copy ptrace_jit to temp path: %@", copyError.localizedDescription ?: @"unknown"]);
+                logger([NSString stringWithFormat:@"Failed to copy %@ to temp path: %@", helperName, copyError.localizedDescription ?: @"unknown"]);
             }
         }
         if (result >= 128) {
@@ -106,7 +135,7 @@
         ProcessControlHandle *processControl = NULL;
         ffiError = process_control_new(session.remoteServer, &processControl);
         if (ffiError) {
-            if (error) *error = MakeError(ProcessControlCreateFailed);
+            if (error) *error = MakeFFIError(ProcessControlCreateFailed, ffiError);
             idevice_error_free(ffiError);
             freeDebugSession(&session);
             return NO;
@@ -119,16 +148,10 @@
             idevice_error_free(ffiError);
         }
         
-        NSError *commandError = nil;
-        NSString *noAckResponse = nil;
-        if (!configureNoAckMode(session.debugProxy, &noAckResponse, &commandError)) {
-            if (error) *error = commandError ?: MakeError(NoAckConfigureFailed);
-            freeDebugSession(&session);
-            return NO;
-        }
-        
+        NSString *noAckResponse = configureNoAckMode(session.debugProxy);
         logger([NSString stringWithFormat:@"QStartNoAckMode result for pid %d: %@", pid, noAckResponse ?: @"<no response>"]);
         
+        NSError *commandError = nil;
         NSString *attachCommand = [NSString stringWithFormat:@"vAttach;%X", pid];
         NSString *attachResponse = nil;
         if (!sendDebugCommand(session.debugProxy, attachCommand, &attachResponse, &commandError)) {
@@ -139,7 +162,7 @@
         
         logger([NSString stringWithFormat:@"Attach response for pid %d: %@", pid, attachResponse.length > 0 ? @"<stop packet>" : @"<no response>"]);
         
-        if (hasTXM26) {
+        if (hasTXMSupport) {
             registerJITEndpointForPID(pid, @"10.7.0.1", 49152);
             
             DebugSession *persistentSession = malloc(sizeof(*persistentSession));
@@ -167,36 +190,6 @@
             freeDebugSession(&session);
         }
         
-        return YES;
-    } else {
-        DeviceProvider *provider = [self getProvider:error];
-        if (!provider) return NO;
-        
-        uint16_t debugPort = 0;
-        if (!startLegacyDebugService(provider, &debugPort, error)) return NO;
-        
-        LegacyDebugConnection connection = {
-            .socketFD = -1,
-            .sslContext = NULL,
-        };
-        
-        if (!connectLegacyDebugSocket(@"10.7.0.1", debugPort, &connection, error)) {
-            return NO;
-        }
-        
-        NSString *attachResponse = nil;
-        NSString *attachCommand = [NSString stringWithFormat:@"vAttach;%08X", (uint32_t)pid];
-        if (!sendLegacyDebugCommand(&connection, attachCommand, &attachResponse, error)) {
-            closeLegacyDebugConnection(&connection);
-            return NO;
-        }
-        
-        logger([NSString stringWithFormat:@"Legacy attach response for pid %d: %@", pid, attachResponse.length > 0 ? attachResponse : @"<no response>"]);
-        
-        // detach immediately
-        if (!detachLegacyDebuggerSession(&connection, pid)) {
-            closeLegacyDebugConnection(&connection);
-        }
         return YES;
     }
     

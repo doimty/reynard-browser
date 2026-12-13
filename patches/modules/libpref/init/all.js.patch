@@ -1,41 +1,51 @@
 diff --git a/modules/libpref/init/all.js b/modules/libpref/init/all.js
-index e0b2092b7a92..6c050f3941be 100644
+index 77cdcd213182..cd2108f4d3e2 100644
 --- a/modules/libpref/init/all.js
 +++ b/modules/libpref/init/all.js
 @@ -66,6 +66,10 @@ pref("security.crash_tracking.js_load_1.maxCrashes", 1);
  
  pref("general.useragent.compatMode.firefox", false);
  
-+// REYNARD: Reduce GeckoView logging noise because the default "Debug" level
++// Reduce GeckoView logging noise because the default "Debug" level
 +// just makes debugging near to impossible.
 +pref("geckoview.logging", "Warn");
 +
  pref("general.config.obscure_value", 13); // for MCD .cfg files
  
  // Whether middle button click with a modifier key starts to autoscroll or
-@@ -2537,6 +2541,11 @@ pref("font.size.monospace.x-math", 13);
-   // For non-Latin/Greek/Cyrillic scripts, there may not be any serif/sans-serif
-   // distinction available, so both generics resolve to the same font.
+@@ -319,7 +323,7 @@ pref("media.videocontrols.keyboard-tab-to-all-controls", true);
  
-+  // REYNARD: default to sans-serif on iOS so generic resolution uses
-+  // -apple-system first for SF-based text rendering.
-+  pref("font.default.x-unicode", "sans-serif");
-+  pref("font.default.x-western", "sans-serif");
-+
-   pref("font.name-list.emoji", "Apple Color Emoji");
+   pref("media.peerconnection.sctp.default_max_streams", 2048);
  
-   pref("font.name-list.serif.ar", "Al Nile");
-@@ -2635,11 +2644,11 @@ pref("font.size.monospace.x-math", 13);
-   pref("font.name-list.monospace.x-tibt", "Menlo, Kailasa");
+-#if defined(XP_MACOSX)
++#if defined(XP_MACOSX) || defined(XP_IOS)
+   pref("media.getusermedia.audio.processing.platform.enabled", true);
+ #else
+   pref("media.getusermedia.audio.processing.platform.enabled", false);
+@@ -1867,7 +1871,7 @@ pref("dom.ipc.processCount.privilegedabout", 1);
+ pref("dom.ipc.processCount.privilegedmozilla", 1);
  
-   pref("font.name-list.serif.x-unicode", "Times New Roman");
--  pref("font.name-list.sans-serif.x-unicode", "Arial");
-+  pref("font.name-list.sans-serif.x-unicode", "-apple-system, Arial");
-   pref("font.name-list.monospace.x-unicode", "Menlo");
+ // Maximum number of isolated content processes per-origin.
+-#ifdef ANDROID
++#if defined(ANDROID) || defined(XP_IOS)
+ pref("dom.ipc.processCount.webIsolated", 1);
+ #else
+ pref("dom.ipc.processCount.webIsolated", 4);
+@@ -2648,7 +2652,7 @@ pref("font.size.monospace.x-math", 13);
+   pref("helpers.private_mailcap_file", "~/.mailcap");
+ #endif // ANDROID
  
-   pref("font.name-list.serif.x-western", "Times New Roman");
--  pref("font.name-list.sans-serif.x-western", "Arial");
-+  pref("font.name-list.sans-serif.x-western", "-apple-system, Arial");
-   pref("font.name-list.monospace.x-western", "Menlo");
+-#if !defined(ANDROID) && !defined(XP_MACOSX) && defined(XP_UNIX)
++#if !defined(ANDROID) && !defined(XP_IOS) && !defined(XP_MACOSX) && defined(XP_UNIX)
+   // Handled differently under Mac/Windows
+   pref("network.protocol-handler.warn-external.file", false);
+   pref("browser.drag_out_of_frame_style", 1);
+@@ -2829,7 +2833,7 @@ pref("font.size.monospace.x-math", 13);
+   // snooper.  So, let's use true for its default value.
+   pref("intl.ime.hack.uim.using_key_snooper", true);
  
-   // XXX Is there an alternative that would be better for 'serif'?
+-#endif // !ANDROID && !XP_MACOSX && XP_UNIX
++#endif // !ANDROID && !XP_IOS && !XP_MACOSX && XP_UNIX
+ 
+ #if defined(ANDROID)
+ 

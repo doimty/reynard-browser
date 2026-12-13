@@ -1,10 +1,10 @@
 diff --git a/media/libcubeb/src/cubeb_resampler_internal.h b/media/libcubeb/src/cubeb_resampler_internal.h
-index b35ec4f79449..1c4b569d44fa 100644
+index d035f27b3b5f..20f1ad305dad 100644
 --- a/media/libcubeb/src/cubeb_resampler_internal.h
 +++ b/media/libcubeb/src/cubeb_resampler_internal.h
-@@ -561,6 +561,11 @@ cubeb_resampler_create_internal(cubeb_stream * stream,
-   /* Determine if we need to resampler one or both directions, and create the
-      resamplers. */
+@@ -462,12 +462,22 @@ cubeb_resampler_create_internal(cubeb_stream * stream,
+   }
+ 
    if (output_params && (output_params->rate != target_rate)) {
 +    if (!output_params->channels || !target_rate || !output_params->rate) {
 +      LOG("Invalid output resampler configuration: channels=%u, source_rate=%u, target_rate=%u",
@@ -14,7 +14,6 @@ index b35ec4f79449..1c4b569d44fa 100644
      output_resampler.reset(new cubeb_resampler_speex_one_way<T>(
          output_params->channels, target_rate, output_params->rate,
          to_speex_quality(quality)));
-@@ -570,6 +575,11 @@ cubeb_resampler_create_internal(cubeb_stream * stream,
    }
  
    if (input_params && (input_params->rate != target_rate)) {

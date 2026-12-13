@@ -6,6 +6,9 @@
 //
 
 import Foundation
+import UIKit
+
+// MARK: - Content Models
 
 public struct ContextElement {
     public enum ElementType {
@@ -22,6 +25,7 @@ public struct ContextElement {
     public let type: ElementType
     public let srcUri: String?
     public let textContent: String?
+    public let isMouseInput: Bool
 }
 
 public enum SlowScriptResponse {
@@ -29,21 +33,7 @@ public enum SlowScriptResponse {
     case resume
 }
 
-public struct ExternalResponseInfo {
-    public let url: String
-    public let localFilePath: String?
-    public let filename: String?
-    public let mimeType: String?
-    public let contentLength: Int64?
-    public let requestMethod: String?
-    public let requestHeaders: [String: String]
-}
-
-public struct SavePdfInfo {
-    public let url: String
-    public let filename: String?
-    public let originalUrl: String?
-}
+// MARK: - Content Delegate
 
 public protocol ContentDelegate {
     func onTitleChange(session: GeckoSession, title: String)
@@ -51,6 +41,7 @@ public protocol ContentDelegate {
     func onFocusRequest(session: GeckoSession)
     func onCloseRequest(session: GeckoSession)
     func onFullScreen(session: GeckoSession, fullScreen: Bool)
+    func onPictureInPictureRestore(session: GeckoSession)
     func onMetaViewportFitChange(session: GeckoSession, viewportFit: String)
     func onProductUrl(session: GeckoSession)
     func onContextMenu(session: GeckoSession, screenX: Int, screenY: Int, element: ContextElement)
@@ -59,13 +50,13 @@ public protocol ContentDelegate {
     func onFirstComposite(session: GeckoSession)
     func onFirstContentfulPaint(session: GeckoSession)
     func onPaintStatusReset(session: GeckoSession)
+    func onPageBackgroundColorChange(session: GeckoSession, color: UIColor)
     func onWebAppManifest(session: GeckoSession, manifest: Any)
     func onSlowScript(session: GeckoSession, scriptFileName: String) async -> SlowScriptResponse
     func onShowDynamicToolbar(session: GeckoSession)
     func onCookieBannerDetected(session: GeckoSession)
     func onCookieBannerHandled(session: GeckoSession)
-    func onExternalResponse(session: GeckoSession, response: ExternalResponseInfo)
-    func onSavePdf(session: GeckoSession, request: SavePdfInfo)
+    func onExternalResponse(session: GeckoSession, response: WebResponse)
 }
 
 extension ContentDelegate {
@@ -74,6 +65,7 @@ extension ContentDelegate {
     public func onFocusRequest(session: GeckoSession) {}
     public func onCloseRequest(session: GeckoSession) {}
     public func onFullScreen(session: GeckoSession, fullScreen: Bool) {}
+    public func onPictureInPictureRestore(session: GeckoSession) {}
     public func onMetaViewportFitChange(session: GeckoSession, viewportFit: String) {}
     public func onProductUrl(session: GeckoSession) {}
     public func onContextMenu(session: GeckoSession, screenX: Int, screenY: Int, element: ContextElement) {}
@@ -82,14 +74,16 @@ extension ContentDelegate {
     public func onFirstComposite(session: GeckoSession) {}
     public func onFirstContentfulPaint(session: GeckoSession) {}
     public func onPaintStatusReset(session: GeckoSession) {}
+    public func onPageBackgroundColorChange(session: GeckoSession, color: UIColor) {}
     public func onWebAppManifest(session: GeckoSession, manifest: Any) {}
     public func onSlowScript(session: GeckoSession, scriptFileName: String) async -> SlowScriptResponse { .halt }
     public func onShowDynamicToolbar(session: GeckoSession) {}
     public func onCookieBannerDetected(session: GeckoSession) {}
     public func onCookieBannerHandled(session: GeckoSession) {}
-    public func onExternalResponse(session: GeckoSession, response: ExternalResponseInfo) {}
-    public func onSavePdf(session: GeckoSession, request: SavePdfInfo) {}
+    public func onExternalResponse(session: GeckoSession, response: WebResponse) {}
 }
+
+// MARK: - Content Events
 
 enum ContentEvents: String, CaseIterable {
     case contentCrash = "GeckoView:ContentCrash"
@@ -102,9 +96,11 @@ enum ContentEvents: String, CaseIterable {
     case focusRequest = "GeckoView:FocusRequest"
     case fullscreenEnter = "GeckoView:FullScreenEnter"
     case fullscreenExit = "GeckoView:FullScreenExit"
+    case pictureInPictureRestore = "GeckoView:PictureInPictureRestore"
     case webAppManifest = "GeckoView:WebAppManifest"
     case firstContentfulPaint = "GeckoView:FirstContentfulPaint"
     case paintStatusReset = "GeckoView:PaintStatusReset"
+    case backgroundColor = "GeckoView:BackgroundColor"
     case previewImage = "GeckoView:PreviewImage"
     case cookieBannerEventDetected = "GeckoView:CookieBannerEvent:Detected"
     case cookieBannerEventHandled = "GeckoView:CookieBannerEvent:Handled"
@@ -112,39 +108,14 @@ enum ContentEvents: String, CaseIterable {
     case onProductUrl = "GeckoView:OnProductUrl"
 }
 
+// MARK: - Content Handler
+
 func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
     GeckoSessionHandler(
         moduleName: "GeckoViewContent",
         events: ContentEvents.allCases.map(\.rawValue),
         session: session
     ) { @MainActor session, delegate, type, message in
-        func parseStringDictionary(_ value: Any?) -> [String: String] {
-            guard let dictionary = value as? [String: Any] else {
-                return [:]
-            }
-            
-            return dictionary.reduce(into: [:]) { result, entry in
-                if let value = entry.value as? String {
-                    result[entry.key] = value
-                } else if let number = entry.value as? NSNumber {
-                    result[entry.key] = number.stringValue
-                }
-            }
-        }
-        
-        func parseInt64(_ value: Any?) -> Int64? {
-            if let intValue = value as? Int64 {
-                return intValue
-            }
-            if let intValue = value as? Int {
-                return Int64(intValue)
-            }
-            if let number = value as? NSNumber {
-                return number.int64Value
-            }
-            return nil
-        }
-        
         guard let event = ContentEvents(rawValue: type) else {
             throw GeckoHandlerError("unknown message \(type)")
         }
@@ -180,7 +151,8 @@ func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
                 altText: message?["alt"] as? String,
                 type: parseElementType(message?["elementType"] as? String ?? ""),
                 srcUri: message?["elementSrc"] as? String,
-                textContent: message?["textContent"] as? String
+                textContent: message?["textContent"] as? String,
+                isMouseInput: message?["isMouseInput"] as? Bool ?? false
             )
             
             delegate?.onContextMenu(
@@ -207,18 +179,7 @@ func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
             return nil
             
         case .externalResponse:
-            delegate?.onExternalResponse(
-                session: session,
-                response: ExternalResponseInfo(
-                    url: message?["url"] as? String ?? "",
-                    localFilePath: message?["localFilePath"] as? String,
-                    filename: message?["filename"] as? String,
-                    mimeType: message?["mimeType"] as? String,
-                    contentLength: parseInt64(message?["contentLength"]),
-                    requestMethod: message?["requestMethod"] as? String,
-                    requestHeaders: parseStringDictionary(message?["requestHeaders"])
-                )
-            )
+            delegate?.onExternalResponse(session: session, response: WebResponse(response: message ?? [:]))
             return nil
             
         case .focusRequest:
@@ -233,6 +194,10 @@ func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
             delegate?.onFullScreen(session: session, fullScreen: false)
             return nil
             
+        case .pictureInPictureRestore:
+            delegate?.onPictureInPictureRestore(session: session)
+            return nil
+            
         case .webAppManifest:
             if let manifest = message?["manifest"] {
                 delegate?.onWebAppManifest(session: session, manifest: manifest as Any)
@@ -245,6 +210,27 @@ func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
             
         case .paintStatusReset:
             delegate?.onPaintStatusReset(session: session)
+            return nil
+            
+        case .backgroundColor:
+            guard let red = PayloadValue.int(message?["red"]),
+                  let green = PayloadValue.int(message?["green"]),
+                  let blue = PayloadValue.int(message?["blue"]),
+                  let alpha = PayloadValue.int(message?["alpha"]),
+                  (0...255).contains(red),
+                  (0...255).contains(green),
+                  (0...255).contains(blue),
+                  (0...255).contains(alpha) else {
+                return nil
+            }
+            
+            let color = UIColor(
+                red: CGFloat(red) / 255,
+                green: CGFloat(green) / 255,
+                blue: CGFloat(blue) / 255,
+                alpha: CGFloat(alpha) / 255
+            )
+            delegate?.onPageBackgroundColorChange(session: session, color: color)
             return nil
             
         case .previewImage:
@@ -263,14 +249,24 @@ func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
             return nil
             
         case .savePdf:
-            delegate?.onSavePdf(
-                session: session,
-                request: SavePdfInfo(
-                    url: message?["url"] as? String ?? "",
-                    filename: message?["filename"] as? String,
-                    originalUrl: message?["originalUrl"] as? String
-                )
-            )
+            guard let url = message?["url"] as? String,
+                  let filename = message?["filename"] as? String,
+                  let originalUrl = message?["originalUrl"] as? String,
+                  let response = try? await GeckoWebExecutor.fetch(WebRequest(uri: url)) else {
+                throw GeckoHandlerError("Failed to create response")
+            }
+            
+            delegate?.onExternalResponse(session: session, response: WebResponse(response: [
+                "uri": originalUrl,
+                "statusCode": response.statusCode != 0 ? response.statusCode : 200,
+                "headers": [
+                    "Content-Type": "application/pdf",
+                    "Content-Disposition": "attachment; filename=\"\(filename)\"",
+                ],
+                "body": response.body,
+                "skipConfirmation": message?["skipConfirmation"] ?? nil,
+                "requestExternalApp": message?["requestExternalApp"] ?? nil,
+            ]))
             return nil
             
         case .onProductUrl:
@@ -279,6 +275,8 @@ func newContentHandler(_ session: GeckoSession) -> GeckoSessionHandler {
         }
     }
 }
+
+// MARK: - Process Hang Handler
 
 enum ProcessHangEvents: String, CaseIterable {
     case hangReport = "GeckoView:HangReport"
@@ -297,14 +295,7 @@ func newProcessHangHandler(_ session: GeckoSession) -> GeckoSessionHandler {
         let delegate = delegate as? ContentDelegate
         switch event {
         case .hangReport:
-            let reportId: Int
-            if let intValue = message?["hangId"] as? Int {
-                reportId = intValue
-            } else if let number = message?["hangId"] as? NSNumber {
-                reportId = number.intValue
-            } else {
-                reportId = 0
-            }
+            let reportID = PayloadValue.int(message?["hangId"]) ?? 0
             
             let response = await delegate?.onSlowScript(
                 session: session,
@@ -315,12 +306,12 @@ func newProcessHangHandler(_ session: GeckoSession) -> GeckoSessionHandler {
             case .resume:
                 session.dispatcher.dispatch(
                     type: "GeckoView:HangReportWait",
-                    message: ["hangId": reportId]
+                    message: ["hangId": reportID]
                 )
             default:
                 session.dispatcher.dispatch(
                     type: "GeckoView:HangReportStop",
-                    message: ["hangId": reportId]
+                    message: ["hangId": reportID]
                 )
             }
             return nil

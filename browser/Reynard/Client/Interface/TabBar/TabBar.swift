@@ -1,0 +1,308 @@
+//
+//  TabBar.swift
+//  Reynard
+//
+//  Created by Minh Ton on 5/3/26.
+//
+
+import UIKit
+
+protocol TabBarDataSource: TabListSource {
+    func selectTab(at index: Int, mode: TabMode)
+    func closeTab(at index: Int, mode: TabMode)
+    func moveTab(from sourceIndex: Int, to destinationIndex: Int, mode: TabMode)
+    func moveTab(withID tabID: UUID, to destinationIndex: Int)
+}
+
+final class TabBar: UIView {
+    private enum UX {
+        static let tabBarHeight: CGFloat = 36
+        static let tabBarBottomPadding: CGFloat = 2
+        static let reorderDropVerticalOutset: CGFloat = 100
+    }
+    
+    enum Visibility: Equatable {
+        case hidden
+        case layoutReserved
+        case visible
+    }
+    
+    struct CellLayout {
+        let width: CGFloat
+        let mode: TabBarCell.LayoutMode
+    }
+    
+    weak var dataSource: TabBarDataSource?
+    
+    private(set) var visibility: Visibility = .hidden
+    private var pendingExpandedTabID: UUID?
+    private var displayedTabIDs: [UUID]?
+    private var needsReloadWhenShown = false
+    private var collapseAlpha: CGFloat = 1
+    private var presentationAlpha: CGFloat = 1
+    
+    var pendingExpandedTabIndex: Int? {
+        guard let pendingExpandedTabID else {
+            return nil
+        }
+        return dataSource?.activeTabs.firstIndex { $0.id == pendingExpandedTabID }
+    }
+    
+    var standardHeight: CGFloat {
+        return UX.tabBarHeight + UX.tabBarBottomPadding
+    }
+    
+    private let tabCollection = TabBarCollection()
+    private lazy var presentation = TabBarPresentation(tabBar: self)
+    
+    private var heightConstraint: NSLayoutConstraint!
+    
+    // MARK: - Lifecycle
+    
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureAppearance()
+        configureHierarchy()
+        configureConstraints()
+        configureTabCollection()
+    }
+    
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+    
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let reorderDropBounds = bounds.insetBy(dx: 0, dy: -UX.reorderDropVerticalOutset)
+        if tabCollection.hasActiveDrag && reorderDropBounds.contains(point) {
+            return tabCollection
+        }
+        
+        let hitView = super.hitTest(point, with: event)
+        return hitView === self && tabCollection.transform.ty < 0 ? nil : hitView
+    }
+    
+    // MARK: - Layout
+    
+    func setVisibility(_ visibility: Visibility, animated: Bool) {
+        presentation.setVisibility(visibility, animated: animated)
+    }
+    
+    func setCollapseOffset(_ offset: CGFloat) {
+        collapseAlpha = 1 - offset / max(bounds.height, 1)
+        alpha = collapseAlpha * presentationAlpha
+        tabCollection.transform = CGAffineTransform(translationX: 0, y: -offset)
+    }
+    
+    func invalidateLayout() {
+        tabCollection.invalidateLayout()
+    }
+    
+    func updateLayout() {
+        clearInvalidPendingExpansion()
+        tabCollection.updateLayout()
+    }
+    
+    func cellLayout(at index: Int) -> CellLayout {
+        let tabs = dataSource?.activeTabs ?? []
+        let horizontalInset = tabCollection.adjustedContentInset.left + tabCollection.adjustedContentInset.right
+        let containerWidth = tabCollection.bounds.width > 1 ? tabCollection.bounds.width : bounds.width
+        let availableWidth = max(0, containerWidth - horizontalInset)
+        let layoutTabCount = max(1, tabs.count)
+        let equalTabWidth = floor(availableWidth / CGFloat(layoutTabCount))
+        
+        if equalTabWidth >= TabBarCell.expandedMinimumWidth {
+            return CellLayout(width: equalTabWidth, mode: .expanded)
+        }
+        
+        let usesExpandedLayout = isTabSelected(at: index)
+        let expandedTabCount = max(1, tabs.indices.reduce(0) { count, tabIndex in
+            count + (isTabSelected(at: tabIndex) ? 1 : 0)
+        })
+        let unselectedTabCount = max(0, layoutTabCount - expandedTabCount)
+        
+        let unselectedTabWidth: CGFloat
+        let usesFaviconOnlyLayout: Bool
+        if unselectedTabCount == 0 {
+            unselectedTabWidth = availableWidth
+            usesFaviconOnlyLayout = false
+        } else {
+            let availableUnselectedWidth = availableWidth - (TabBarCell.expandedMinimumWidth * CGFloat(expandedTabCount))
+            unselectedTabWidth = floor(availableUnselectedWidth / CGFloat(unselectedTabCount))
+            usesFaviconOnlyLayout = unselectedTabWidth <= TabBarCell.collapsedMinimumWidth
+        }
+        
+        if usesExpandedLayout {
+            return CellLayout(width: TabBarCell.expandedMinimumWidth, mode: .expanded)
+        }
+        
+        if usesFaviconOnlyLayout {
+            return CellLayout(width: TabBarCell.collapsedMinimumWidth, mode: .faviconOnly)
+        }
+        
+        return CellLayout(width: max(0, unselectedTabWidth), mode: .expanded)
+    }
+    
+    // MARK: - Updates
+    
+    func reloadTabs() {
+        guard visibility != .hidden else {
+            needsReloadWhenShown = true
+            displayedTabIDs = nil
+            return
+        }
+        
+        clearInvalidPendingExpansion()
+        let tabs = dataSource?.activeTabs ?? []
+        let (insertedIndices, deletedIndices) = changedTabIndices(in: tabs)
+        if !insertedIndices.isEmpty && deletedIndices.isEmpty {
+            tabCollection.updateTabs(inserting: insertedIndices)
+        } else if insertedIndices.isEmpty && !deletedIndices.isEmpty {
+            tabCollection.updateTabs(deleting: deletedIndices)
+        } else {
+            tabCollection.reloadTabs()
+        }
+        displayedTabIDs = tabs.map { $0.id }
+    }
+    
+    func reloadTab(at index: Int) {
+        tabCollection.reloadTab(at: index)
+    }
+    
+    func setPendingExpansion(to tab: Tab?) {
+        pendingExpandedTabID = tab?.id
+        if tab != nil {
+            tabCollection.reloadTabs()
+        }
+    }
+    
+    func isTabSelected(at index: Int) -> Bool {
+        guard let tabs = dataSource?.activeTabs,
+              tabs.indices.contains(index) else {
+            return false
+        }
+        
+        return isTabSelected(id: tabs[index].id)
+    }
+    
+    func isTabSelected(id: UUID) -> Bool {
+        guard let tabs = dataSource?.activeTabs else {
+            return false
+        }
+        
+        let selectedTabID = pendingExpandedTabID.flatMap { pendingTabID in
+            tabs.first { $0.id == pendingTabID }?.id
+        }
+        ?? dataSource?.selectedTab?.id
+        return id == selectedTabID
+    }
+    
+    func setPresentationAlpha(_ alpha: CGFloat) {
+        presentationAlpha = alpha
+        self.alpha = collapseAlpha * presentationAlpha
+    }
+    
+    private func changedTabIndices(in tabs: [Tab]) -> (inserted: [Int], deleted: [Int]) {
+        guard let displayedTabIDs,
+              !displayedTabIDs.isEmpty,
+              displayedTabIDs.count != tabs.count else {
+            return ([], [])
+        }
+        
+        let currentTabIDs = tabs.map { $0.id }
+        let displayedTabIDSet = Set(displayedTabIDs)
+        let currentTabIDSet = Set(currentTabIDs)
+        if displayedTabIDs.count < currentTabIDs.count {
+            guard displayedTabIDSet.isSubset(of: currentTabIDSet) else {
+                return ([], [])
+            }
+            return (currentTabIDs.indices.filter { !displayedTabIDSet.contains(currentTabIDs[$0]) }, [])
+        }
+        
+        guard currentTabIDSet.isSubset(of: displayedTabIDSet) else {
+            return ([], [])
+        }
+        return ([], displayedTabIDs.indices.filter { !currentTabIDSet.contains(displayedTabIDs[$0]) })
+    }
+    
+    // MARK: - Collection Coordination
+    
+    func requestSelectTab(at index: Int) {
+        guard let dataSource else {
+            return
+        }
+        dataSource.selectTab(at: index, mode: dataSource.selectedTabMode)
+    }
+    
+    func requestCloseTab(at index: Int) {
+        pendingExpandedTabID = nil
+        guard let dataSource else {
+            return
+        }
+        dataSource.closeTab(at: index, mode: dataSource.selectedTabMode)
+    }
+    
+    func requestMoveTab(from sourceIndex: Int, to destinationIndex: Int) {
+        guard let dataSource else {
+            return
+        }
+        dataSource.moveTab(from: sourceIndex, to: destinationIndex, mode: dataSource.selectedTabMode)
+        displayedTabIDs = dataSource.activeTabs.map { $0.id }
+    }
+    
+    func requestMoveTab(_ tab: Tab, to destinationIndex: Int) {
+        dataSource?.moveTab(withID: tab.id, to: destinationIndex)
+    }
+    
+    // MARK: - View Setup
+    
+    private func configureAppearance() {
+        translatesAutoresizingMaskIntoConstraints = false
+        backgroundColor = .clear
+        clipsToBounds = true
+        isHidden = true
+    }
+    
+    private func configureHierarchy() {
+        addSubview(tabCollection)
+    }
+    
+    private func configureConstraints() {
+        heightConstraint = heightAnchor.constraint(equalToConstant: 0)
+        let tabCollectionHeightConstraint = tabCollection.heightAnchor.constraint(equalToConstant: UX.tabBarHeight)
+        NSLayoutConstraint.activate([
+            tabCollection.leadingAnchor.constraint(equalTo: leadingAnchor),
+            tabCollection.trailingAnchor.constraint(equalTo: trailingAnchor),
+            tabCollection.topAnchor.constraint(equalTo: topAnchor),
+            tabCollectionHeightConstraint,
+            heightConstraint,
+        ])
+    }
+    
+    private func configureTabCollection() {
+        tabCollection.attach(to: self)
+    }
+    
+    // MARK: - Layout State
+    
+    private func clearInvalidPendingExpansion() {
+        guard pendingExpandedTabID != nil else {
+            return
+        }
+        
+        if pendingExpandedTabIndex == nil {
+            pendingExpandedTabID = nil
+        }
+    }
+    
+    // MARK: - Presentation Coordination
+    
+    func applyVisibility(_ visibility: Visibility) {
+        self.visibility = visibility
+        let isHidden = visibility == .hidden
+        heightConstraint.constant = isHidden ? 0 : standardHeight
+        if !isHidden, needsReloadWhenShown {
+            needsReloadWhenShown = false
+            reloadTabs()
+        }
+    }
+}

@@ -7,17 +7,25 @@
 
 import Foundation
 
+// MARK: - Progress Delegate
+
 public protocol ProgressDelegate {
     func onPageStart(session: GeckoSession, url: String)
     func onPageStop(session: GeckoSession, success: Bool)
+    func onReloadCancelled(session: GeckoSession)
     func onProgressChange(session: GeckoSession, progress: Int)
+    func onSessionStateChange(session: GeckoSession, sessionState: GeckoSessionState)
 }
 
 extension ProgressDelegate {
     public func onPageStart(session: GeckoSession, url: String) {}
     public func onPageStop(session: GeckoSession, success: Bool) {}
+    public func onReloadCancelled(session: GeckoSession) {}
     public func onProgressChange(session: GeckoSession, progress: Int) {}
+    public func onSessionStateChange(session: GeckoSession, sessionState: GeckoSessionState) {}
 }
+
+// MARK: - Progress Events
 
 enum ProgressEvents: String, CaseIterable {
     case pageStart = "GeckoView:PageStart"
@@ -26,6 +34,8 @@ enum ProgressEvents: String, CaseIterable {
     case securityChanged = "GeckoView:SecurityChanged"
     case stateUpdated = "GeckoView:StateUpdated"
 }
+
+// MARK: - Progress Handler
 
 func newProgressHandler(_ session: GeckoSession) -> GeckoSessionHandler {
     GeckoSessionHandler(
@@ -54,6 +64,11 @@ func newProgressHandler(_ session: GeckoSession) -> GeckoSessionHandler {
         case .securityChanged:
             return nil
         case .stateUpdated:
+            guard session.historyDelegate == nil,
+                  let data = message?["data"] as? [String: Any] else {
+                return nil
+            }
+            session.handleSessionStateUpdate(data)
             return nil
         }
     }

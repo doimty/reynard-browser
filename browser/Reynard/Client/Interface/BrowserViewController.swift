@@ -9,26 +9,187 @@ import GeckoView
 import UIKit
 
 final class BrowserViewController: UIViewController {
-    lazy var tabManager: TabManager = TabManagerImplementation(delegate: self)
-    private var orientationBeforeFullscreen: UIInterfaceOrientation?
+    private enum UX {
+        static let layoutAnimationDuration: TimeInterval = 0.22
+        static let fallbackTopInset: CGFloat = 24
+        static let keyboardAnimationDuration: TimeInterval = 0.25
+        static let keyboardAnimationCurve: UInt = 7
+        static let floatingKeyboardWidthRatio: CGFloat = 0.8
+    }
     
-    private(set) var isInFullscreenMedia = false {
+    private struct KeyboardAnimation {
+        let duration: TimeInterval
+        let curve: UIView.AnimationOptions
+    }
+    
+    // MARK: - State
+    
+    let sessionManager = SessionManager()
+    private lazy var promptCoordinator = PromptCoordinator(
+        presenter: PromptPresenter(window: { [weak self] in self?.view.window }),
+        onPromptFinished: { [weak self] session in
+            self?.requestContentKeyboardFocus(for: session)
+        }
+    )
+    private lazy var permissionCoordinator = PermissionCoordinator(
+        promptPresenter: PermissionPromptPresenter(window: { [weak self] in self?.view.window }),
+        onPromptFinished: { [weak self] session in
+            self?.requestContentKeyboardFocus(for: session)
+        }
+    )
+    private lazy var pagePrintCoordinator = PagePrintCoordinator { [weak self] session in
+        return self?.tabManager.tab(for: session)?.title
+    }
+    private lazy var selectionActionCoordinator = SelectionActionCoordinator(
+        presenter: SelectionActionPresenter(
+            onMenuDismissed: { [weak self] session in
+                self?.requestContentKeyboardFocus(for: session)
+            },
+            onFindInPage: { [weak self] session, query in
+                guard let self,
+                      self.tabManager.selectedTab?.session === session else {
+                    return
+                }
+                
+                self.browserChrome.showActionBar(.findInPage(query: query), animated: true)
+            }
+        )
+    )
+    lazy var tabManager: TabManager = TabManager(
+        delegate: self,
+        sessionHandlerDelegate: self,
+        thumbnailDelegate: self,
+        sessionManager: sessionManager,
+        promptCoordinator: promptCoordinator,
+        permissionCoordinator: permissionCoordinator,
+        pagePrintCoordinator: pagePrintCoordinator,
+        selectionActionCoordinator: selectionActionCoordinator
+    )
+    
+    weak var fullscreenSession: GeckoSession?
+    private let allowsSidebarHosting: Bool
+    private(set) var startup: TabStartup?
+    private var shouldRestoreContentFocus = false
+    private(set) var browserLayout = BrowserLayout.initial(
+        interfaceIdiom: UIDevice.current.userInterfaceIdiom
+    )
+    
+    // MARK: - Views And Coordinators
+    
+    let tabOverview = TabOverview()
+    let contentView = ContentView()
+    lazy var browserChrome = BrowserChrome()
+    var tabBar: TabBar { return browserChrome.tabBar }
+    
+    private(set) lazy var toolbarController = ToolbarController(
+        browserChrome: browserChrome,
+        tabBar: tabBar,
+        contentView: contentView,
+        rootView: view
+    )
+    
+    lazy var overlayCoordinator = OverlayCoordinator(
+        parentViewController: self,
+        contentView: contentView,
+        browserChrome: browserChrome
+    )
+    lazy var homepageOverlayCoordinator = HomepageOverlayCoordinator(
+        delegate: self,
+        overlayCoordinator: overlayCoordinator,
+        toolbarController: toolbarController,
+        browserChrome: browserChrome,
+        contentView: contentView,
+        tabManager: tabManager
+    )
+    lazy var searchOverlayCoordinator = SearchOverlayCoordinator(
+        delegate: self,
+        overlayCoordinator: overlayCoordinator,
+        toolbarController: toolbarController,
+        browserChrome: browserChrome,
+        contentView: contentView,
+        tabManager: tabManager
+    )
+    lazy var contextMenuCoordinator = ContextMenuCoordinator(
+        host: self,
+        sessionManager: sessionManager,
+        contentView: contentView,
+        tabManager: tabManager
+    )
+    lazy var downloadsCoordinator = DownloadsCoordinator(delegate: self)
+    lazy var sidebarCoordinator = SidebarCoordinator(
+        host: self,
+        canHostSidebar: allowsSidebarHosting
+    )
+    lazy var addonCoordinator = AddonCoordinator(
+        delegate: self,
+        sessionManager: sessionManager,
+        tabManager: tabManager
+    )
+    private(set) lazy var screenOrientationController = ScreenOrientationController(
+        viewController: self,
+        onOrientationChange: { [weak self] interfaceOrientation in
+            self?.sidebarCoordinator.notifyScreenOrientationChanged(to: interfaceOrientation)
+        }
+    )
+    
+    private(set) var isShowingFullscreenMedia = false {
         didSet {
             setNeedsStatusBarAppearanceUpdate()
         }
     }
     
+    // MARK: - Lifecycle
+    
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        if #available(iOS 26.0, *) {
+            return .default
+        }
+        
+        guard browserLayout.chromeMode == .phone,
+              !tabOverview.isPresented else {
+            return .default
+        }
+        
+        switch contentView.state.overlayPresentation {
+        case .visible(.homepage):
+            let foregroundColor = HomepageWallpaper.foregroundColor(for: .embedded(layout: browserLayout))
+            return foregroundColor.isLightColor(in: traitCollection) ? .lightContent : .darkContent
+        case .visible(.search):
+            return .default
+        case .hidden:
+            let backgroundColor = tabManager.selectedTab.map {
+                sessionManager.pageBackgroundColor(for: $0.session)
+            } ?? .systemBackground
+            return backgroundColor.isLightColor(in: traitCollection) ? .darkContent : .lightContent
+        }
+    }
+    
     override var prefersStatusBarHidden: Bool {
-        return isInFullscreenMedia
+        return isShowingFullscreenMedia
     }
     
     override var childForStatusBarHidden: UIViewController? {
-        shouldEmbedSidebarContainer ? embeddedSplitController : nil
+        return sidebarCoordinator.statusBarController
     }
     
-    init(isSidebarContainerHost: Bool = true) {
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        if let lockedOrientations = screenOrientationController.lockedOrientations {
+            return lockedOrientations
+        }
+        
+        return browserLayout.interfaceIdiom == .pad ? .all : .allButUpsideDown
+    }
+    
+    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        return screenOrientationController.preferredInterfaceOrientation(
+            allowedBy: supportedInterfaceOrientations
+        ) ?? .portrait
+    }
+    
+    init(canHostSidebar: Bool = true, startup: TabStartup?) {
+        self.allowsSidebarHosting = canHostSidebar
+        self.startup = startup
         super.init(nibName: nil, bundle: nil)
-        self.isSidebarContainerHost = isSidebarContainerHost
     }
     
     required init?(coder: NSCoder) {
@@ -36,9 +197,6 @@ final class BrowserViewController: UIViewController {
     }
     
     deinit {
-        if isInFullscreenMedia {
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
         NotificationCenter.default.removeObserver(self)
     }
     
@@ -46,342 +204,1042 @@ final class BrowserViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         
-        if shouldEmbedSidebarContainer {
-            setupEmbeddedSidebarContainer()
+        if sidebarCoordinator.installHostIfNeeded() {
+            startup = nil
             return
         }
         
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(addressBarPositionDidChange),
-            name: Notification.Name("addressBarPositionChanged"),
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(landscapeTabBarDidChange),
-            name: Notification.Name("landscapeTabBarChanged"),
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(changeWebsiteModeRequested),
-            name: AddressBarMenu.changeWebsiteModeNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(presentAddonSettingsRequested(_:)),
-            name: AddressBarMenu.presentAddonSettingsNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(presentWebsiteSettingsRequested),
-            name: AddressBarMenu.presentWebsiteSettingsNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(presentAddBookmarkRequested(_:)),
-            name: AddressBarMenu.addBookmarkNotification,
-            object: nil
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(applyUpdateMenuButtonBadge),
-            name: AppUpdates.updateAvailableNotification,
-            object: nil
-        )
+        RuntimePreferences.apply() // Gecko prefs
         
-        configureContextMenu()
-        observeDownloadState()
-        syncDownloadButtonState()
-        browserUI.configureLayout()
-        browserUI.observeKeyboard()
-        addressBarGestures.configureGestures()
-        restoreTabOverviewMode()
+        configureBrowserInterface()
+        observeNotifications()
+        contextMenuCoordinator.configure()
+        downloadsCoordinator.startObservingStore()
+        downloadsCoordinator.syncToolbarButtonState()
         syncBrowserNavigationChrome(animated: false)
-        syncSidebarButtonItem()
+        browserChrome.syncSidebarButton(splitViewController: splitViewController)
+        applyUpdateMenuButtonBadge()
         
-        if AppUpdates.shared.hasUpdate {
-            applyUpdateMenuButtonBadge()
+        if let startup {
+            tabManager.createInitialTab(startup)
+            self.startup = nil
         }
-        
-        tabManager.createInitialTab()
+        tabOverview.restoreMode(TabOverview.Mode(tabMode: tabManager.selectedTabMode))
         refreshAddressBar()
+        homepageOverlayCoordinator.updatePresentation(animated: false)
         
         Task { @MainActor [weak self] in
             guard let self else {
                 return
             }
             
-            SitePermissionController.shared.attach(controller: self)
-            SitePermissionController.shared.start()
-            await self.addonController.start()
-            self.tabManager.selectedTab?.session.setAddonTabActive(true)
+            await self.addonCoordinator.start()
+            if let session = self.tabManager.selectedTab?.session {
+                session.setAddonTabActive(true)
+            }
         }
         
-        browserUI.applyChromeLayout(animated: false)
+        updateBrowserLayout(animated: false)
     }
     
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        guard !shouldEmbedSidebarContainer else {
-            return
+        toolbarController.unlock(for: .viewPresentation)
+        performContentLifecycle {
+            syncBrowserNavigationChrome(animated: animated)
         }
-        syncBrowserNavigationChrome(animated: animated)
     }
     
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        guard !shouldEmbedSidebarContainer else {
-            return
+        performContentLifecycle {
+            toolbarController.lock(for: .viewPresentation)
+            shouldRestoreContentFocus =
+            tabManager.selectedTab?.session.engineView?.isFirstResponder == true
+            view.endEditing(true)
         }
-        view.endEditing(true)
     }
     
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard !shouldEmbedSidebarContainer else {
-            return
+        performContentLifecycle {
+            syncBrowserNavigationChrome(animated: false)
+            browserChrome.syncSidebarButton(splitViewController: splitViewController)
+            downloadsCoordinator.syncToolbarButtonState()
+            updateBrowserLayout(animated: false)
+            if shouldRestoreContentFocus {
+                shouldRestoreContentFocus = false
+                requestContentKeyboardFocus()
+            }
+            
+            requestHomepageAddressBarFocus()
         }
-        syncBrowserNavigationChrome(animated: false)
-        syncSidebarButtonItem()
-        syncDownloadButtonState()
-        browserUI.applyChromeLayout(animated: false)
+    }
+    
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        
+        let showsHomepage = tabManager.selectedTab.map(homepageOverlayCoordinator.isHomepageTab) ?? false
+        toolbarController.updateLayout(
+            chromeMode: browserLayout.chromeMode,
+            isToolbarEnabled: !isShowingFullscreenMedia,
+            extendsContentBehindToolbar: showsHomepage
+        )
+        homepageOverlayCoordinator.updateVisibleContentInsets()
+        invalidateNavigationThumbnailsIfNeeded()
     }
     
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        guard !shouldEmbedSidebarContainer else {
-            embeddedSplitController?.refreshSidebarVisibility()
+        let changesBrowserLayout = previousTraitCollection.map(traitCollection.hasDifferentBrowserLayout(comparedTo:)) ?? true
+        guard changesBrowserLayout else {
             return
         }
-        syncBrowserNavigationChrome(animated: false)
-        syncSidebarButtonItem()
-        refreshAddressBar()
-        browserUI.applyChromeLayout(animated: false)
-        browserUI.tabOverviewCollection.tabsCollection.collectionViewLayout.invalidateLayout()
-        browserUI.tabOverviewCollection.privateTabsCollection.collectionViewLayout.invalidateLayout()
-        browserUI.tabBar.collectionView.collectionViewLayout.invalidateLayout()
-        tabOverviewPresentation.refreshForCurrentOrientation()
+        
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.isViewLoaded,
+                  self.view.window != nil,
+                  !self.sidebarCoordinator.refreshHostVisibility() else {
+                return
+            }
+            
+            self.syncBrowserNavigationChrome(animated: false)
+            self.browserChrome.syncSidebarButton(splitViewController: self.splitViewController)
+            self.refreshAddressBar()
+            self.updateBrowserLayout(animated: false)
+            self.tabOverview.invalidateItemLayout()
+            self.tabBar.invalidateLayout()
+        }
     }
     
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
-        guard !shouldEmbedSidebarContainer else {
+        
+        guard isViewLoaded else {
             return
         }
         
-        coordinator.animate { _ in
-            self.syncBrowserNavigationChrome(animated: false)
-            self.syncSidebarButtonItem()
-            self.browserUI.tabOverviewCollection.tabsCollection.collectionViewLayout.invalidateLayout()
-            self.browserUI.tabOverviewCollection.privateTabsCollection.collectionViewLayout.invalidateLayout()
-            self.browserUI.tabBar.collectionView.collectionViewLayout.invalidateLayout()
-        } completion: { _ in
-            self.syncBrowserNavigationChrome(animated: false)
-            self.syncSidebarButtonItem()
-            self.browserUI.geckoView.transform = .identity
-            self.addressBarGestures.resetHorizontalTransition()
-            self.tabOverviewPresentation.refreshForCurrentOrientation()
-            DispatchQueue.main.async {
-                guard self.isViewLoaded, self.view.window != nil else {
-                    return
+        if let readerSettings = presentedViewController as? ReaderSettingsViewController {
+            readerSettings.dismiss(animated: false)
+        }
+        
+        coordinator.animate(alongsideTransition: { _ in
+            self.sidebarCoordinator.refreshHostVisibility()
+        })
+        
+        performContentLifecycle {
+            toolbarController.reset(animated: false)
+            coordinator.animate { _ in
+                self.syncBrowserNavigationChrome(animated: false)
+                self.browserChrome.syncSidebarButton(splitViewController: self.splitViewController)
+                self.tabOverview.invalidateItemLayout()
+                if !self.sidebarCoordinator.hostsSidebar {
+                    self.tabOverview.applyLayout(toolbarPosition: self.resolveBrowserLayout().tabOverviewToolbarPosition, animated: false)
                 }
-                self.browserUI.applyChromeLayout(animated: false)
+                self.tabBar.invalidateLayout()
+            } completion: { _ in
+                self.syncBrowserNavigationChrome(animated: false)
+                self.browserChrome.syncSidebarButton(splitViewController: self.splitViewController)
+                self.contentView.setTransitionTransform(.identity)
+                self.browserChrome.addressBar.resetHorizontalTransition()
+                self.tabOverview.invalidateItemLayout()
+                DispatchQueue.main.async {
+                    guard self.isViewLoaded,
+                          self.view.window != nil else {
+                        return
+                    }
+                    
+                    self.updateBrowserLayout(animated: false)
+                }
             }
         }
     }
     
-    @discardableResult
-    func createTab(selecting: Bool, windowId: String? = nil, at index: Int? = nil, isPrivate: Bool? = nil) -> Int {
-        let shouldCreatePrivate = isPrivate ?? (tabManager.selectedTabMode == .private)
-        let createdIndex = tabManager.addTab(selecting: selecting, windowId: windowId, at: index, isPrivate: shouldCreatePrivate)
-        pendingExpandedTabBarIndex = selecting ? createdIndex : nil
-        return createdIndex
-    }
+    // MARK: - Browser Layout
     
-    func selectTab(at index: Int, animated: Bool) {
-        pendingSelectionAnimation = animated
-        tabManager.selectTab(at: index, mode: nil)
-    }
-    
-    func moveTab(from sourceIndex: Int, to destinationIndex: Int) {
-        tabManager.moveTab(from: sourceIndex, to: destinationIndex, mode: nil)
-    }
-    
-    func closeTab(at index: Int) {
-        pendingExpandedTabBarIndex = nil
-        tabManager.removeTab(at: index, mode: nil)
-    }
-    
-    func clearAllTabs() {
-        pendingExpandedTabBarIndex = nil
-        tabManager.removeAllTabs(mode: nil)
-    }
-    
-    func browse(to term: String) {
-        tabManager.browse(to: term)
-    }
-    
-    func openExternalURL(_ url: URL) {
-        let targetController = activeContentController
-        targetController.loadViewIfNeeded()
-        let targetTab = targetController.prepareTabForExternalLoad()
-        targetController.tabManager.browse(to: url.absoluteString, in: targetTab)
-    }
-    
-    private var activeContentController: BrowserViewController {
-        embeddedSplitController?.contentBrowserViewController ?? self
-    }
-    
-    private func prepareTabForExternalLoad() -> Tab {
-        let targetMode = tabManager.selectedTabMode
-        let targetIsPrivate = targetMode == .private
-        let activeTabs = targetIsPrivate ? tabManager.privateTabs : tabManager.regularTabs
-        
-        guard !activeTabs.isEmpty else {
-            let createdIndex = createTab(selecting: true, at: 0, isPrivate: targetIsPrivate)
-            let updatedTabs = targetIsPrivate ? tabManager.privateTabs : tabManager.regularTabs
-            return updatedTabs[createdIndex]
+    private func configureBrowserInterface() {
+        contentView.keyCommandDelegate = self
+        contentView.onAppearanceChanged = { [weak self] in
+            self?.setNeedsStatusBarAppearanceUpdate()
         }
         
-        if let selectedTab = tabManager.selectedTab,
-           selectedTab.isPrivate == targetIsPrivate,
-           isBlankTab(selectedTab) {
-            return selectedTab
-        }
+        browserChrome.addressBar.configure(
+            delegate: self,
+            searchDelegate: self,
+            gestureDelegate: self
+        )
+        configureBrowserChromeActions()
+        tabBar.dataSource = self
+        tabOverview.configure(dataSource: self, delegate: self, presentationContext: self)
         
-        let createdIndex = createTab(selecting: true, at: activeTabs.count, isPrivate: targetIsPrivate)
-        let updatedTabs = targetIsPrivate ? tabManager.privateTabs : tabManager.regularTabs
-        return updatedTabs[createdIndex]
+        view.addSubview(tabOverview.backdropView)
+        view.addSubview(contentView)
+        view.addSubview(tabOverview)
+        view.addSubview(browserChrome)
+        contentView.configureLayout(
+            topAnchor: view.topAnchor,
+            bottomAnchor: view.bottomAnchor
+        )
+        
+        NSLayoutConstraint.activate([
+            contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            contentView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor).withPriority(.defaultHigh),
+            contentView.bottomAnchor.constraint(equalTo: browserChrome.bottomToolbarTopAnchor).withPriority(.defaultHigh),
+            browserChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            browserChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            browserChrome.topAnchor.constraint(equalTo: view.topAnchor),
+            browserChrome.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            
+            tabOverview.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tabOverview.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tabOverview.topAnchor.constraint(equalTo: view.topAnchor),
+            tabOverview.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            
+            tabOverview.backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            tabOverview.backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            tabOverview.backdropView.topAnchor.constraint(equalTo: view.topAnchor),
+            tabOverview.backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
     }
     
-    private func isBlankTab(_ tab: Tab) -> Bool {
-        guard let url = tab.url?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !url.isEmpty else {
-            return true
+    private func configureBrowserChromeActions() {
+        contentView.onBack = { [weak self] in
+            self?.tabManager.goBack()
+        }
+        contentView.onForward = { [weak self] in
+            self?.tabManager.goForward()
+        }
+        contentView.onErrorAction = { [weak self] action in
+            self?.performErrorPageAction(action)
         }
         
-        return url.lowercased().hasPrefix("about:blank")
+        browserChrome.onSidebar = { [weak self] in
+            self?.sidebarCoordinator.toggle(animated: true)
+        }
+        
+        browserChrome.onBack = { [weak self] in
+            self?.toolbarController.reset(preserveManualCollapse: true)
+            self?.tabManager.goBack()
+        }
+        browserChrome.onForward = { [weak self] in
+            self?.toolbarController.reset(preserveManualCollapse: true)
+            self?.tabManager.goForward()
+        }
+        browserChrome.configureNavigationMenus(
+            itemsProvider: { [weak self] direction in
+                guard let tab = self?.tabManager.selectedTab,
+                      let sessionState = tab.displayedSessionState else {
+                    return []
+                }
+                
+                switch direction {
+                case .back:
+                    return sessionState.backHistory
+                case .forward:
+                    return sessionState.forwardHistory
+                }
+            },
+            onSelect: { [weak self] direction, index in
+                guard let self else {
+                    return
+                }
+                
+                self.toolbarController.reset(preserveManualCollapse: true)
+                self.tabManager.goToHistory(offset: direction == .back ? -(index + 1) : index + 1)
+            }
+        )
+        
+        browserChrome.configureLibraryMenus { [weak self] section in
+            self?.presentLibrary(initialSection: section)
+        }
+        browserChrome.configureRecentlyClosedTabsMenu(
+            isAvailable: { [weak self] in
+                guard let self else {
+                    return false
+                }
+                
+                return self.tabManager.selectedTabMode == .regular
+            },
+            itemsProvider: {
+                TabManagementStore.shared.recentlyClosedTabs(
+                    limit: Prefs.HomepageSettings.recentlyClosedTabLimit
+                )
+            },
+            onSelect: { [weak self] id in
+                guard let self,
+                      self.tabManager.selectedTabMode == .regular else {
+                    return
+                }
+                
+                self.toolbarController.reset()
+                self.dismissAddressBarEditingAndOverlays()
+                _ = self.tabManager.restoreRecentlyClosedTab(id: id)
+            }
+        )
+        
+        browserChrome.configureTabOverviewMenus(
+            tabCountProvider: { [weak self] in
+                self?.tabManager.activeTabs.count ?? 0
+            },
+            onCloseAllTabs: { [weak self] in
+                self?.closeAllTabs()
+            },
+            onCloseTab: { [weak self] in
+                self?.closeTab()
+            },
+            onNewPrivateTab: { [weak self] in
+                self?.createNewTabAnimated(mode: .private)
+            },
+            onNewTab: { [weak self] in
+                self?.createNewTabAnimated(mode: .regular)
+            }
+        )
+        
+        browserChrome.onShare = { [weak self] in
+            guard let self,
+                  let tab = self.tabManager.selectedTab,
+                  let url = tab.shareableURL else {
+                return
+            }
+            
+            let sourceView = self.browserChrome.sharePopoverSourceView()
+            self.presentShareSheet(
+                items: [url],
+                sourceView: sourceView,
+                sourceRect: sourceView.bounds,
+                applicationActivities: [
+                    BookmarkActivity(url: url),
+                    AddToFavoritesActivity(url: url),
+                    FindInPageActivity(url: url),
+                    PagePrintActivity(session: tab.session, jobName: tab.title)
+                ],
+                onActivityPerformed: { [weak self] activityType in
+                    guard let self else {
+                        return
+                    }
+                    
+                    if activityType == BookmarkActivity.identifier {
+                        self.presentBookmarkEditor(addToFavorites: false)
+                    } else if activityType == AddToFavoritesActivity.identifier {
+                        self.presentBookmarkEditor(addToFavorites: true)
+                    } else if activityType == FindInPageActivity.identifier {
+                        self.browserChrome.showActionBar(.findInPage(), animated: true)
+                    }
+                }
+            )
+        }
+        
+        browserChrome.onLibrary = { [weak self] in
+            self?.presentLibrary()
+        }
+        browserChrome.onHistory = { [weak self] in
+            self?.presentLibrary(initialSection: .history)
+        }
+        browserChrome.onBookmarks = { [weak self] in
+            self?.presentLibrary(initialSection: .bookmarks)
+        }
+        browserChrome.onAddBookmark = { [weak self] in
+            self?.presentBookmarkEditor(addToFavorites: false)
+        }
+        browserChrome.onDownloads = { [weak self] in
+            self?.presentLibrary(initialSection: .downloads)
+        }
+        browserChrome.onSettings = { [weak self] in
+            self?.presentLibrary(initialSection: .settings)
+        }
+        
+        browserChrome.onNewTab = { [weak self] in
+            guard let self else {
+                return
+            }
+            
+            if self.browserLayout.chromeMode == .phone {
+                self.createNewTabAnimated(mode: self.tabManager.selectedTabMode)
+            } else {
+                self.createNewTab()
+            }
+        }
+        browserChrome.onTabOverview = { [weak self] in
+            self?.setTabOverviewVisible(true, animated: true)
+        }
+        browserChrome.onOverlayDismiss = { [weak self] in
+            self?.toolbarController.reset()
+            self?.dismissAddressBarEditingAndChromeOverlay()
+        }
+        
+        browserChrome.onShowReader = { [weak self] in
+            self?.showReader()
+        }
+        browserChrome.onShowFindInPage = { [weak self] in
+            self?.showFindInPage()
+        }
+        browserChrome.onShowPageZoom = { [weak self] in
+            self?.showPageZoom()
+        }
+        browserChrome.onHideToolbar = { [weak self] in
+            self?.toolbarController.collapseUntilReset()
+        }
+        
+        browserChrome.onPageZoomOut = { [weak self] in
+            self?.setSelectedPageZoomToPreviousLevel()
+        }
+        browserChrome.onPageZoomIn = { [weak self] in
+            self?.setSelectedPageZoomToNextLevel()
+        }
+        browserChrome.onPageZoomReset = { [weak self] in
+            self?.setSelectedPageZoomLevel(Prefs.BrowsingSettings.defaultPageZoomLevel)
+        }
+        
+        browserChrome.onFindInPage = { [weak self] query, backwards in
+            guard let self,
+                  let session = self.tabManager.selectedTab?.session else {
+                return nil
+            }
+            
+            if query != nil {
+                session.setFindInPageMatchHighlighting(true)
+            }
+            
+            let result = try? await session.findInPage(query, backwards: backwards)
+            guard self.tabManager.selectedTab?.session === session else {
+                return nil
+            }
+            
+            guard let result else {
+                return nil
+            }
+            
+            return (result.current, result.total)
+        }
+        browserChrome.onClearFindInPage = { [weak self] in
+            self?.tabManager.selectedTab?.session.clearFindInPageMatches()
+        }
+        browserChrome.onFindInPageVisibilityChanged = { [weak self] visible in
+            if visible {
+                self?.toolbarController.collapseBottomToolbar()
+            } else {
+                self?.toolbarController.restoreBottomToolbar()
+                self?.requestContentKeyboardFocus()
+            }
+        }
+        
+        browserChrome.onKeyboardDismissal = { [weak self] in
+            self?.tabManager.selectedTab?.session.dismissSoftwareKeyboard()
+        }
     }
     
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        if isInFullscreenMedia && !isPad {
-            return .landscape
+    func updateBrowserLayout(
+        animated: Bool,
+        duration: TimeInterval = UX.layoutAnimationDuration
+    ) {
+        if sidebarCoordinator.hostsSidebar {
+            sidebarCoordinator.updateContentLayout(
+                animated: animated,
+                duration: duration
+            )
+            return
         }
         
-        return isPad ? .all : .allButUpsideDown
+        let previousLayout = browserLayout
+        browserLayout = resolveBrowserLayout()
+        if browserLayout != previousLayout {
+            if let readerSettings = presentedViewController as? ReaderSettingsViewController {
+                readerSettings.dismiss(animated: false)
+            }
+            
+            dismissAddressBarEditingAndOverlays()
+        }
+        
+        applyBrowserLayout(animated: animated)
+        homepageOverlayCoordinator.updatePresentation(animated: false)
+        searchOverlayCoordinator.updatePresentedLayout()
+        
+        let layoutBlock = {
+            self.view.layoutIfNeeded()
+        }
+        
+        animated
+        ? UIView.animate(withDuration: duration, animations: layoutBlock)
+        : layoutBlock()
     }
     
-    override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
-        if isInFullscreenMedia && !isPad {
-            return .landscapeRight
+    func dismissAddressBarEditingAndOverlays() {
+        homepageOverlayCoordinator.resetPresentationSession()
+        searchOverlayCoordinator.resetPresentationSession()
+        browserChrome.resetAddressBarEditing()
+        overlayCoordinator.discardAll(animated: false)
+        applyBrowserLayout(animated: false)
+    }
+    
+    var hasAddressBarEditingOrOverlays: Bool {
+        let isEditing = browserChrome.addressBar.isEditingText || searchOverlayCoordinator.isFocused
+        let showsSearch = overlayCoordinator.contains(.search, on: .embedded) || overlayCoordinator.contains(.search, on: .detached)
+        let showsDetachedHomepage = overlayCoordinator.contains(.homepage, on: .detached)
+        return isEditing || showsSearch || showsDetachedHomepage
+    }
+    
+    func dismissAddressBarEditingAndChromeOverlay() {
+        homepageOverlayCoordinator.resetPresentationSession()
+        searchOverlayCoordinator.resetPresentationSession()
+        browserChrome.resetAddressBarEditing()
+        overlayCoordinator.dismiss(.homepage, on: .detached, animated: false)
+        overlayCoordinator.dismiss(.search, on: .detached, animated: false)
+        applyBrowserLayout(animated: false)
+        requestContentKeyboardFocus()
+    }
+    
+    func updateBrowserLayoutIfNeeded(
+        animated: Bool,
+        duration: TimeInterval = UX.layoutAnimationDuration
+    ) {
+        guard browserLayout != resolveBrowserLayout() else {
+            return
         }
         
-        return .portrait
+        updateBrowserLayout(animated: animated, duration: duration)
+    }
+    
+    func applyBrowserLayout(animated: Bool = false) {
+        if isShowingFullscreenMedia {
+            applyFullscreenLayout()
+        } else {
+            switch browserLayout.chromeMode {
+            case .phone:
+                applyPhoneLayout()
+            case .compact:
+                applyCompactLayout()
+            case .pad:
+                applyPadLayout(animated: animated)
+            }
+        }
+        
+        applyTabOverviewLayout()
+        applyBrowserChromeLayout(animated: animated)
+        updateNavigationButtons()
+        setNeedsStatusBarAppearanceUpdate()
+    }
+    
+    private func applyFullscreenLayout() {
+        contentView.applyLayout(
+            ContentView.LayoutState(mode: .fullscreen),
+            topAnchor: view.topAnchor,
+            bottomAnchor: view.bottomAnchor
+        )
+        tabBar.setVisibility(.hidden, animated: false)
+    }
+    
+    private func applyPhoneLayout() {
+        let isSearchFocused = searchOverlayCoordinator.isFocused && !tabOverview.isPresented
+        contentView.applyLayout(
+            ContentView.LayoutState(mode: isSearchFocused ? .searchFocused : .standard),
+            topAnchor: view.safeAreaLayoutGuide.topAnchor,
+            bottomAnchor: isSearchFocused
+            ? view.safeAreaLayoutGuide.bottomAnchor
+            : browserChrome.bottomToolbarTopAnchor
+        )
+        tabBar.setVisibility(.hidden, animated: false)
+    }
+    
+    private func applyCompactLayout() {
+        contentView.applyLayout(
+            ContentView.LayoutState(mode: .standard),
+            topAnchor: browserChrome.topToolbarBottomAnchor,
+            bottomAnchor: browserChrome.bottomToolbarTopAnchor
+        )
+        tabBar.setVisibility(.hidden, animated: false)
+    }
+    
+    private func applyPadLayout(animated: Bool) {
+        contentView.applyLayout(
+            ContentView.LayoutState(mode: .standard),
+            topAnchor: browserChrome.tabBarBottomAnchor,
+            bottomAnchor: view.bottomAnchor
+        )
+        tabBar.setVisibility(targetTabBarVisibility, animated: animated)
+    }
+    
+    var targetTabBarVisibility: TabBar.Visibility {
+        guard browserLayout.chromeMode == .pad else {
+            return .hidden
+        }
+        
+        let showsTabBar = browserLayout.interfaceIdiom == .pad
+        ? tabManager.activeTabs.count > 1
+        : tabManager.activeTabs.count > 1 && Prefs.AppearanceSettings.showsLandscapeTabBar
+        guard showsTabBar else {
+            return .hidden
+        }
+        
+        return tabOverview.isPresented ? .layoutReserved : .visible
+    }
+    
+    private func applyTabOverviewLayout() {
+        tabOverview.applyLayout(
+            toolbarPosition: browserLayout.tabOverviewToolbarPosition,
+            animated: false
+        )
+    }
+    
+    private func applyBrowserChromeLayout(animated: Bool) {
+        let searchState: BrowserChrome.SearchState
+        if isShowingFullscreenMedia {
+            searchState = .inactive
+        } else {
+            searchState = overlayCoordinator.chromeStateForAddressBarScrollDismissal(layout: browserLayout)
+            ?? searchOverlayCoordinator.chromeState
+        }
+        
+        browserChrome.apply(state: BrowserChrome.State(
+            position: browserLayout.chromePosition,
+            mode: browserLayout.chromeMode,
+            presentation: isShowingFullscreenMedia
+            ? .fullscreenMedia
+            : (tabOverview.coversBrowserChrome ? .tabOverview : .browsing),
+            search: searchState,
+            topInset: browserTopInset(),
+            interfaceIdiom: browserLayout.interfaceIdiom,
+            orientation: browserLayout.orientation,
+            isSidebarOverlayLayout: BrowserLayout.isSidebarOverlayLayout(in: view),
+            sidebarButtonVisible: sidebarCoordinator.showChromeSidebarButton,
+            animatesChromeStateChanges: animated
+        ))
+    }
+    
+    private func resolveBrowserLayout() -> BrowserLayout {
+        return BrowserLayout.resolve(
+            interfaceIdiom: traitCollection.userInterfaceIdiom,
+            orientation: currentViewportOrientation(),
+            addressBarPosition: Prefs.AppearanceSettings.addressBarPosition,
+            in: view
+        )
+    }
+    
+    private func currentViewportOrientation() -> BrowserLayout.ViewportOrientation {
+        if let interfaceOrientation = view.window?.windowScene?.interfaceOrientation,
+           interfaceOrientation != .unknown {
+            return interfaceOrientation.isLandscape ? .landscape : .portrait
+        }
+        
+        return view.bounds.width > view.bounds.height ? .landscape : .portrait
+    }
+    
+    private func invalidateNavigationThumbnailsIfNeeded() {
+        let didResizeWebContent = contentView.updateWebContentSize()
+        guard didResizeWebContent else {
+            return
+        }
+        
+        NavigationHistoryStore.shared.invalidateThumbnails()
+        updateNavigationButtons()
+    }
+    
+    private func browserTopInset() -> CGFloat {
+        return sidebarCoordinator.topInset(fallback: UX.fallbackTopInset)
+    }
+    
+    // MARK: - Sidebar
+    
+    private func performContentLifecycle(_ action: () -> Void) {
+        guard !sidebarCoordinator.hostsSidebar else {
+            return
+        }
+        
+        action()
+    }
+    
+    // MARK: - Notifications
+    
+    private func observeNotifications() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(setNeedsStatusBarAppearanceUpdate),
+            name: .homepageSettingsDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardFrameWillChange(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(keyboardWillHide(_:)),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(selectionSystemUIDidDismiss(_:)),
+            name: .selectionSystemUIDidDismiss,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(engineViewDidShow(_:)),
+            name: .engineViewDidShow,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(addressBarPositionDidChange),
+            name: .addressBarPositionDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(landscapeTabBarDidChange),
+            name: .landscapeTabBarDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(appearanceGestureSettingsDidChange),
+            name: .appearanceGestureSettingsDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applyUpdateMenuButtonBadge),
+            name: .appUpdateAvailable,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(newTabDisplayOptionDidChange),
+            name: .newTabDisplayOptionDidChange,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(bookmarkStoreDidChange),
+            name: .bookmarkStoreDidChange,
+            object: nil
+        )
+    }
+    
+    @objc private func newTabDisplayOptionDidChange() {
+        homepageOverlayCoordinator.updatePresentation(animated: true)
+        if let tab = tabManager.selectedTab {
+            tabManager.thumbnails.captureThumbnail(of: tab)
+        }
+    }
+    
+    @objc func addressBarPositionDidChange() {
+        updateBrowserLayout(animated: true)
+    }
+    
+    @objc func landscapeTabBarDidChange() {
+        updateBrowserLayout(animated: true)
+    }
+    
+    @objc private func appearanceGestureSettingsDidChange() {
+        updateBrowserLayout(animated: false)
+    }
+    
+    @objc func applyUpdateMenuButtonBadge() {
+        browserChrome.setMenuButtonIndicatesUpdate(BrowserUpdates.shared.hasUpdate)
+    }
+    
+    @objc private func bookmarkStoreDidChange() {
+        updatePageActionButtons()
+    }
+    
+    // MARK: - Keyboard
+    
+    func requestHomepageAddressBarFocus() {
+        let expectedSession = tabManager.selectedTab?.session
+        
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let tab = tabManager.selectedTab,
+                  tab.session === expectedSession else {
+                return
+            }
+            
+            guard homepageOverlayCoordinator.isHomepageTab(tab),
+                  tab.session.isInHardwareKeyboardMode() else {
+                return
+            }
+            
+            guard !tabOverview.isPresented,
+                  !tabOverview.isTransitionRunning else {
+                return
+            }
+            
+            guard !browserChrome.addressBar.isEditingText,
+                  presentedControllerInHierarchy == nil else {
+                return
+            }
+            
+            browserChrome.addressBar.focusForHardwareKeyboard()
+        }
+    }
+    
+    func requestContentKeyboardFocus(for expectedSession: GeckoSession? = nil) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
+                return
+            }
+            
+            if let presentedController = presentedControllerInHierarchy {
+                guard let transitionCoordinator = presentedController.transitionCoordinator else {
+                    return
+                }
+                
+                transitionCoordinator.animate(alongsideTransition: nil) { [weak self] _ in
+                    self?.requestContentKeyboardFocus(for: expectedSession)
+                }
+                return
+            }
+            
+            restoreContentKeyboardFocus(for: expectedSession)
+        }
+    }
+    
+    private func restoreContentKeyboardFocus(for expectedSession: GeckoSession? = nil) {
+        guard !browserChrome.addressBar.isEditingText,
+              let selectedSession = tabManager.selectedTab?.session else {
+            return
+        }
+        
+        if let expectedSession,
+           expectedSession !== selectedSession {
+            return
+        }
+        
+        guard contentView.isDisplaying(session: selectedSession),
+              let engineView = selectedSession.engineView,
+              let window = engineView.window,
+              window.isKeyWindow,
+              window.windowScene?.activationState == .foregroundActive else {
+            return
+        }
+        
+        selectedSession.focusForHardwareKeyboard()
+    }
+    
+    private var presentedControllerInHierarchy: UIViewController? {
+        var controller: UIViewController? = self
+        while let currentController = controller {
+            if let presentedController = currentController.presentedViewController {
+                return presentedController
+            }
+            
+            controller = currentController.parent
+        }
+        
+        return nil
+    }
+    
+    @objc private func selectionSystemUIDidDismiss(_ notification: Notification) {
+        guard let source = notification.object as? UIView,
+              let session = tabManager.selectedTab?.session,
+              let engineView = session.engineView,
+              source.isDescendant(of: engineView) else {
+            return
+        }
+        
+        requestContentKeyboardFocus(for: session)
+    }
+    
+    @objc private func engineViewDidShow(_ notification: Notification) {
+        guard let source = notification.object as? UIView,
+              let session = tabManager.selectedTab?.session,
+              let engineView = session.engineView,
+              source.isDescendant(of: engineView),
+              !tabOverview.isPresented,
+              !tabOverview.isTransitionRunning else {
+            return
+        }
+        
+        requestContentKeyboardFocus(for: session)
+    }
+    
+    @objc private func keyboardFrameWillChange(_ notification: Notification) {
+        guard let frameValue = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue,
+              let screen = view.window?.screen else {
+            return
+        }
+        
+        let isHardwareKeyboardMode = tabManager.selectedTab?.session.isInHardwareKeyboardMode() == true
+        if !isHardwareKeyboardMode {
+            browserChrome.addressBar.restoreEditingLayout()
+        }
+        
+        let keyboardFrame = view.convert(frameValue.cgRectValue, from: screen.coordinateSpace)
+        let keyboardOverlap = max(0, view.bounds.maxY - keyboardFrame.minY)
+        let keyboardInset = max(0, keyboardOverlap - view.safeAreaInsets.bottom)
+        
+        let spansWindow = view.bounds.width > 0
+        && keyboardFrame.width >= view.bounds.width * UX.floatingKeyboardWidthRatio
+        let sitsFlushWithBottom = keyboardFrame.maxY >= view.bounds.maxY - 8
+        let isDockedKeyboard = spansWindow && sitsFlushWithBottom
+        let isFloatingKeyboard = browserLayout.interfaceIdiom == .pad && !isDockedKeyboard
+        
+        let shouldAdjustForKeyboard = keyboardInset > 0
+        && !isFloatingKeyboard
+        && !tabOverview.isPresented
+        && !isHardwareKeyboardMode
+        
+        let isPresentingOverContent = presentedControllerInHierarchy.map { !$0.isBeingDismissed } ?? false
+        let shouldRelocateInput = shouldAdjustForKeyboard
+        && !searchOverlayCoordinator.isFocused
+        && !browserChrome.isShowingFindInPage
+        && !isPresentingOverContent
+        
+        if shouldRelocateInput {
+            toolbarController.lock(for: .inputRelocation)
+        } else {
+            toolbarController.unlock(for: .inputRelocation)
+        }
+        
+        if shouldRelocateInput && browserLayout.interfaceIdiom == .phone {
+            browserChrome.showActionBar(.keyboardDismissal, animated: false)
+        } else if browserChrome.isShowingKeyboardDismissal {
+            browserChrome.dismissActionBar(animated: false)
+        }
+        
+        let isShowingActionBar = browserChrome.isShowingFindInPage || browserChrome.isShowingKeyboardDismissal
+        let shouldDockActionBar = shouldAdjustForKeyboard && isShowingActionBar
+        let shouldDockAddressBar = shouldAdjustForKeyboard
+        && browserLayout.chromeMode == .phone
+        && searchOverlayCoordinator.isFocused
+        
+        let animation = keyboardAnimation(from: notification)
+        browserChrome.dockActionBar(offset: shouldDockActionBar ? -keyboardOverlap : 0)
+        browserChrome.dockAddressBar(offset: shouldDockAddressBar ? -keyboardInset : 0)
+        animateLayout(animation)
+        
+        contentView.updateFocusedInputRelocation(
+            above: shouldRelocateInput ? keyboardFrame : nil,
+            bottomInset: browserChrome.isShowingKeyboardDismissal ? ActionBarStyle.compact.height : 0,
+            animationDuration: animation.duration,
+            animationOptions: animation.curve
+        )
+    }
+    
+    @objc private func keyboardWillHide(_ notification: Notification) {
+        toolbarController.unlock(for: .inputRelocation)
+        
+        if browserChrome.isShowingKeyboardDismissal {
+            browserChrome.dismissActionBar(animated: false)
+        }
+        
+        let animation = keyboardAnimation(from: notification)
+        contentView.resetFocusedInputRelocation(
+            animationDuration: animation.duration,
+            animationOptions: animation.curve
+        )
+        browserChrome.dockActionBar(offset: 0)
+        browserChrome.dockAddressBar(offset: 0)
+        animateLayout(animation)
+    }
+    
+    private func keyboardAnimation(from notification: Notification) -> KeyboardAnimation {
+        let userInfo = notification.userInfo
+        let duration = userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? TimeInterval ?? UX.keyboardAnimationDuration
+        let rawCurve = userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? UX.keyboardAnimationCurve
+        
+        return KeyboardAnimation(
+            duration: duration,
+            curve: UIView.AnimationOptions(rawValue: rawCurve << 16)
+        )
+    }
+    
+    private func animateLayout(_ animation: KeyboardAnimation) {
+        UIView.animate(withDuration: animation.duration, delay: 0, options: [animation.curve]) {
+            self.view.layoutIfNeeded()
+        }
+    }
+    
+    // MARK: - Browser UI Updates
+    
+    func syncBrowserNavigationChrome(animated: Bool) {
+        navigationController?.setNavigationBarHidden(true, animated: animated)
+        navigationItem.leftItemsSupplementBackButton = false
+        navigationItem.hidesBackButton = true
+        navigationItem.leftBarButtonItems = []
+        navigationItem.leftBarButtonItem = nil
+    }
+    
+    func updateNavigationButtons() {
+        guard let tab = tabManager.selectedTab else {
+            contentView.setHistoryNavigation(
+                canGoBack: false,
+                canGoForward: false,
+                returnsToOpenerOnBack: false,
+                backPreviewImage: nil,
+                forwardPreviewImage: nil,
+                isNavigationGestureEnabled: false
+            )
+            return
+        }
+        
+        browserChrome.updateNavigation(
+            canGoBack: tabManager.canGoBack,
+            canGoForward: tab.state.navigationState.canGoForward,
+            canShare: tab.shareableURL != nil
+        )
+        
+        let previewImages = tab.navigationPreviewImages
+        contentView.setHistoryNavigation(
+            canGoBack: tabManager.canGoBack,
+            canGoForward: tab.state.navigationState.canGoForward,
+            returnsToOpenerOnBack: !tab.state.navigationState.canGoBack && tabManager.openerTab != nil,
+            backPreviewImage: tab.state.navigationState.canGoBack ? previewImages.backImage : nil,
+            forwardPreviewImage: previewImages.forwardImage,
+            isNavigationGestureEnabled: true
+        )
+    }
+    
+    func updatePageActionButtons() {
+        let readerMode = tabManager.selectedTab?.state.readerMode ?? ReaderModeState()
+        let url = tabManager.selectedTab?.url.flatMap(URL.init(string:))
+        
+        browserChrome.updatePageActions(
+            canUsePageTools: url?.host != nil,
+            canShowReader: readerMode.isReaderable || readerMode.isActive,
+            isBookmarked: url.map { BookmarkStore.shared.bookmark(savedFor: $0) != nil } ?? false
+        )
     }
     
     func applyFullscreenState(_ fullScreen: Bool, for session: GeckoSession?) {
         if fullScreen {
-            activeFullscreenSession = session
-        } else if activeFullscreenSession === session || session == nil {
-            activeFullscreenSession = nil
+            fullscreenSession = session
+        } else if fullscreenSession === session || session == nil {
+            fullscreenSession = nil
         }
         
-        guard isInFullscreenMedia != fullScreen else {
+        guard isShowingFullscreenMedia != fullScreen else {
             return
         }
         
         if fullScreen {
-            if tabOverviewPresentation.isVisible {
-                tabOverviewPresentation.setVisible(false, animated: false)
+            if tabOverview.isPresented {
+                tabOverview.setPresented(false, animated: false)
             }
-            setSearchFocused(false, animated: false)
+            
+            searchOverlayCoordinator.setFocused(false, animated: false)
             view.endEditing(true)
         }
         
-        isInFullscreenMedia = fullScreen
-        browserUI.applyChromeLayout(animated: true)
-        updateFullscreenOrientation(fullScreen)
-        UIApplication.shared.isIdleTimerDisabled = fullScreen
+        sidebarCoordinator.setFullscreen(fullScreen)
+        isShowingFullscreenMedia = fullScreen
+        updateBrowserLayout(animated: false)
+        screenOrientationController.setFullscreen(fullScreen)
+        requestContentKeyboardFocus(for: tabManager.selectedTab?.session)
     }
     
-    private func updateFullscreenOrientation(_ fullScreen: Bool) {
-        guard !isPad else {
+    func exitFullscreenIfNeeded() {
+        guard isShowingFullscreenMedia,
+              let session = fullscreenSession else {
             return
         }
         
-        if #available(iOS 16.0, *) {
-            setNeedsUpdateOfSupportedInterfaceOrientations()
-        }
-        
-        if fullScreen {
-            if let currentOrientation = view.window?.windowScene?.interfaceOrientation,
-               currentOrientation != .unknown {
-                orientationBeforeFullscreen = currentOrientation
-            } else if orientationBeforeFullscreen == nil {
-                orientationBeforeFullscreen = .portrait
-            }
-            
-            let targetOrientation: UIInterfaceOrientation
-            if let currentOrientation = view.window?.windowScene?.interfaceOrientation,
-               currentOrientation.isLandscape {
-                targetOrientation = currentOrientation
-            } else {
-                targetOrientation = .landscapeRight
-            }
-            forceInterfaceOrientation(targetOrientation)
-        } else {
-            let targetOrientation = orientationBeforeFullscreen ?? .portrait
-            forceInterfaceOrientation(targetOrientation)
-            orientationBeforeFullscreen = nil
-        }
-    }
-    
-    private func forceInterfaceOrientation(_ orientation: UIInterfaceOrientation) {
-        let orientationMask: UIInterfaceOrientationMask
-        switch orientation {
-        case .portrait:
-            orientationMask = .portrait
-        case .portraitUpsideDown:
-            orientationMask = .portraitUpsideDown
-        case .landscapeLeft:
-            orientationMask = .landscapeLeft
-        case .landscapeRight:
-            orientationMask = .landscapeRight
-        default:
-            return
-        }
-        
-        if #available(iOS 16.0, *) {
-            guard let windowScene = view.window?.windowScene else {
-                return
-            }
-            
-            let geometryPreferences = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: orientationMask)
-            windowScene.requestGeometryUpdate(geometryPreferences)
-            UIViewController.attemptRotationToDeviceOrientation()
-            return
-        }
-        
-        let deviceOrientation: UIDeviceOrientation
-        switch orientation {
-        case .portrait:
-            deviceOrientation = .portrait
-        case .portraitUpsideDown:
-            deviceOrientation = .portraitUpsideDown
-        case .landscapeLeft:
-            deviceOrientation = .landscapeRight
-        case .landscapeRight:
-            deviceOrientation = .landscapeLeft
-        default:
-            return
-        }
-        
-        UIDevice.current.setValue(deviceOrientation.rawValue, forKey: "orientation")
-        UIViewController.attemptRotationToDeviceOrientation()
+        session.exitFullScreen()
+        applyFullscreenState(false, for: session)
     }
 }

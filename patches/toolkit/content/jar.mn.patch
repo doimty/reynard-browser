@@ -1,8 +1,8 @@
 diff --git a/toolkit/content/jar.mn b/toolkit/content/jar.mn
-index 625400e72c8e..17b053d8b844 100644
+index cf24e466dba5..fbff5ff1faf9 100644
 --- a/toolkit/content/jar.mn
 +++ b/toolkit/content/jar.mn
-@@ -52,9 +52,7 @@ toolkit.jar:
+@@ -55,9 +55,7 @@ toolkit.jar:
     content/global/buildconfig.css
     content/global/colorpicker.html
     content/global/contentAreaUtils.js

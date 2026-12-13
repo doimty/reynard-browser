@@ -1,18 +1,18 @@
 diff --git a/gfx/layers/ipc/CompositorBridgeChild.cpp b/gfx/layers/ipc/CompositorBridgeChild.cpp
-index 5753b34b927f..2265a91e40d1 100644
+index 95536ba2ed32..c9d98b266227 100644
 --- a/gfx/layers/ipc/CompositorBridgeChild.cpp
 +++ b/gfx/layers/ipc/CompositorBridgeChild.cpp
-@@ -204,7 +204,8 @@ void CompositorBridgeChild::ShutDown() {
+@@ -206,7 +206,8 @@ void CompositorBridgeChild::ShutDown() {
    }
  }
  
 -void CompositorBridgeChild::InitForContent(uint32_t aNamespace) {
 +void CompositorBridgeChild::InitForContent(uint32_t aNamespace,
 +                                           uint64_t aProcessToken) {
-   MOZ_ASSERT(NS_IsMainThread());
-   MOZ_ASSERT(aNamespace);
+   MOZ_RELEASE_ASSERT(NS_IsMainThread());
+   MOZ_RELEASE_ASSERT(aNamespace);
  
-@@ -218,6 +219,7 @@ void CompositorBridgeChild::InitForContent(uint32_t aNamespace) {
+@@ -220,6 +221,7 @@ void CompositorBridgeChild::InitForContent(uint32_t aNamespace) {
  
    mCanSend = true;
    mIdNamespace = aNamespace;
@@ -20,13 +20,10 @@ index 5753b34b927f..2265a91e40d1 100644
  
    sCompositorBridge = this;
  }
-@@ -305,6 +307,15 @@ void CompositorBridgeChild::ActorDestroy(ActorDestroyReason aWhy) {
+@@ -308,6 +310,12 @@ void CompositorBridgeChild::ActorDestroy(ActorDestroyReason aWhy) {
      // false.
      gfxCriticalNote << "CompositorBridgeChild receives IPC close with "
                         "reason=AbnormalShutdown";
-+
-+    // REYNARD: In content processes, propagate abnormal compositor shutdown
-+    // along with the current GPU process token so parent can recover.
 +    if (mProcessToken && XRE_IsContentProcess()) {
 +      if (dom::ContentChild* contentChild = dom::ContentChild::GetSingleton();
 +          contentChild && contentChild->CanSend()) {

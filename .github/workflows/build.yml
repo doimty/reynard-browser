@@ -1,206 +1,93 @@
 name: Build Reynard
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      xcode_version:
-        description: 'Xcode version (e.g. 16.2, 26.4.1)'
-        required: false
-        default: ''
+      checkout_ref:
+        description: Git ref to build
+        required: true
         type: string
-      publish_release:
-        description: 'Publish packages to a GitHub Release'
-        required: false
+      nightly:
+        description: Build nightly version
         default: false
         type: boolean
-      release_tag:
-        description: 'Release tag, for example 0.4.0-cn.1'
-        required: false
-        default: ''
-        type: string
-      prerelease:
-        description: 'Mark the GitHub Release as a pre-release'
-        required: false
-        default: true
-        type: boolean
-  push:
-    tags:
-      - '*'
-  release:
-    types: [published]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
-    name: Build IPA packages
-    runs-on: macos-26
-    timeout-minutes: 360
+  gecko-standard-1:
+    name: Build Gecko (1/3)
+    uses: ./.github/workflows/build-gecko.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      variant: standard
 
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.4.1.app/Contents/Developer
+  gecko-standard-2:
+    name: Build Gecko (2/3)
+    needs: gecko-standard-1
+    if: ${{ needs.gecko-standard-1.outputs.checkpoint != '' }}
+    uses: ./.github/workflows/build-gecko.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      variant: standard
+      checkpoint: ${{ needs.gecko-standard-1.outputs.checkpoint }}
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          submodules: false
-          fetch-depth: 0
+  gecko-standard-3:
+    name: Build Gecko (3/3)
+    needs: gecko-standard-2
+    if: ${{ needs.gecko-standard-2.outputs.checkpoint != '' }}
+    uses: ./.github/workflows/build-gecko.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      variant: standard
+      checkpoint: ${{ needs.gecko-standard-2.outputs.checkpoint }}
+      final: true
 
-      - name: Initialize lightweight submodules
-        run: |
-          git submodule sync -- support/idevice engine/firefox
-          git submodule update --init --depth 1 --recursive support/idevice
+  gecko-nojemalloc-1:
+    name: Build Gecko (no jemalloc) (1/3)
+    uses: ./.github/workflows/build-gecko.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      variant: nojemalloc
 
-      - name: Select Xcode 26.4.1 (iOS SDK 26.4)
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: '26.4.1'
+  gecko-nojemalloc-2:
+    name: Build Gecko (no jemalloc) (2/3)
+    needs: gecko-nojemalloc-1
+    if: ${{ needs.gecko-nojemalloc-1.outputs.checkpoint != '' }}
+    uses: ./.github/workflows/build-gecko.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      variant: nojemalloc
+      checkpoint: ${{ needs.gecko-nojemalloc-1.outputs.checkpoint }}
 
-      - name: Verify Xcode and iOS SDK
-        run: |
-          xcodebuild -version
-          echo "---"
-          xcrun --sdk iphoneos --show-sdk-version
-          echo "---"
-          xcodebuild -showsdks | grep -i ios || true
+  gecko-nojemalloc-3:
+    name: Build Gecko (no jemalloc) (3/3)
+    needs: gecko-nojemalloc-2
+    if: ${{ needs.gecko-nojemalloc-2.outputs.checkpoint != '' }}
+    uses: ./.github/workflows/build-gecko.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      variant: nojemalloc
+      checkpoint: ${{ needs.gecko-nojemalloc-2.outputs.checkpoint }}
+      final: true
 
-      - name: Install dependencies
-        run: |
-          brew update
-          if brew info autoconf@2.13 >/dev/null 2>&1; then
-            brew install autoconf@2.13 ccache ldid lld nasm pkg-config yasm
-          else
-            echo "autoconf@2.13 is unavailable on this Homebrew runner; falling back to autoconf"
-            brew install autoconf ccache ldid lld nasm pkg-config yasm
-          fi
+  app-standard:
+    name: Package Reynard.ipa and Reynard-TrollStore.tipa
+    needs: [gecko-standard-1, gecko-standard-2, gecko-standard-3]
+    if: ${{ !cancelled() && !failure() }}
+    uses: ./.github/workflows/build-app.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      nightly: ${{ inputs.nightly }}
+      variant: standard
 
-          # zstandard: mach uses .tar.zst for toolchain artifacts (clang/etc.).
-          # Without it, mach silently fails to unpack toolchain tarballs and the
-          # subsequent `mach build` errors with "Failed to find an adequate linker".
-          # --break-system-packages: Python 3.14 on macos-26 enforces PEP 668.
-          python3 -m pip install --upgrade pip --break-system-packages
-          python3 -m pip install zstandard --break-system-packages
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
-      - name: Cache cargo registry and git
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin
-          key: ${{ runner.os }}-cargo-${{ hashFiles('support/idevice/ffi/Cargo.lock', 'support/idevice/ffi/Cargo.toml') }}-v2
-          restore-keys: |
-            ${{ runner.os }}-cargo-
-
-      - name: Install cbindgen
-        # cbindgen generates C headers from Rust sources during Gecko configure.
-        # Placed after cargo cache restore so subsequent runs reuse ~/.cargo/bin/cbindgen.
-        run: |
-          if ! command -v cbindgen >/dev/null 2>&1; then
-            cargo install --locked cbindgen
-          fi
-          cbindgen --version
-
-      - name: Prepare Gecko source
-        run: |
-          ./tools/development/update-gecko.sh
-          ./tools/development/apply-patches.sh
-
-      - name: Cache Gecko build state
-        uses: actions/cache@v4
-        with:
-          path: |
-            engine/firefox/obj-*
-            ~/.mozbuild
-          key: ${{ runner.os }}-gecko-${{ hashFiles('engine/release.txt', 'patches/**/*.patch', 'tools/development/build-gecko.sh') }}
-          restore-keys: |
-            ${{ runner.os }}-gecko-
-
-      - name: Build idevice helper library
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          ./tools/development/build-idevice.sh
-
-      - name: Fetch Mozilla toolchain artifacts
-        working-directory: engine/firefox
-        run: |
-          # mach configure downloads Mozilla's clang/toolchain artifacts,
-          # including the wasm-capable compiler that Xcode clang lacks.
-          ./mach configure 2>&1 | tail -200
-
-      - name: Build Gecko engine
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          ./tools/development/build-gecko.sh
-
-      - name: Resolve package version
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "release" ]; then
-            VERSION="${{ github.event.release.tag_name }}"
-          elif [ -n "${{ github.event.inputs.release_tag }}" ]; then
-            VERSION="${{ github.event.inputs.release_tag }}"
-          elif [ "${{ github.ref_type }}" = "tag" ]; then
-            VERSION="${{ github.ref_name }}"
-          else
-            VERSION="$(git rev-parse --short HEAD)"
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "Package version: $VERSION"
-
-      - name: Archive Reynard app
-        env:
-          XCODEBUILD_EXTRA_ARGS: >-
-            CODE_SIGNING_ALLOWED=NO
-            CODE_SIGNING_REQUIRED=NO
-            CODE_SIGN_IDENTITY=-
-            AD_HOC_CODE_SIGNING_ALLOWED=YES
-        run: |
-          ./tools/release/build-app.sh
-
-      - name: Create IPA packages
-        run: |
-          ./tools/release/create-ipa.sh
-          ls -lh dist/*.ipa dist/*.tipa
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Reynard-${{ env.VERSION }}
-          path: |
-            dist/Reynard.ipa
-            dist/Reynard-TrollStore.tipa
-            dist/Reynard-Jailbroken.ipa
-          if-no-files-found: error
-
-      - name: Attach packages to published release
-        if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/Reynard.ipa
-            dist/Reynard-TrollStore.tipa
-            dist/Reynard-Jailbroken.ipa
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Publish packages to requested release
-        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' && github.event.inputs.release_tag != '' }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event.inputs.release_tag }}
-          name: ${{ github.event.inputs.release_tag }}
-          prerelease: ${{ github.event.inputs.prerelease }}
-          files: |
-            dist/Reynard.ipa
-            dist/Reynard-TrollStore.tipa
-            dist/Reynard-Jailbroken.ipa
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  app-nojemalloc:
+    name: Package Reynard-Jailbroken.ipa
+    needs: [gecko-nojemalloc-1, gecko-nojemalloc-2, gecko-nojemalloc-3]
+    if: ${{ !cancelled() && !failure() }}
+    uses: ./.github/workflows/build-app.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref }}
+      nightly: ${{ inputs.nightly }}
+      variant: nojemalloc

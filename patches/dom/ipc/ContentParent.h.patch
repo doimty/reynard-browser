@@ -1,10 +1,10 @@
 diff --git a/dom/ipc/ContentParent.h b/dom/ipc/ContentParent.h
-index 7fc464ceb107..cbc3bd78bc4c 100644
+index 9692b13b4f04..820ec32399a7 100644
 --- a/dom/ipc/ContentParent.h
 +++ b/dom/ipc/ContentParent.h
-@@ -744,6 +744,9 @@ class ContentParent final : public PContentParent,
-       const OriginAttributes& aOriginAttributes, uint64_t aInnerWindowId,
-       const nsCString& aPartitionKey, BlobURLDataRequestResolver&& aResolver);
+@@ -756,6 +756,9 @@ class ContentParent final : public PContentParent,
+ 
+   bool WasA11yEverActivated() const { return mWasA11yEverActivated; }
  
 +  mozilla::ipc::IPCResult RecvNotifyGPUProcessLost(
 +      const uint64_t& aProcessToken);

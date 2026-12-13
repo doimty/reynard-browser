@@ -11,7 +11,13 @@ xcuserdata/
 
 # AI agent stuff
 AGENTS.md
+.agents
+
+# Research stuff
+research/
 
 # Build artifacts
 dist/
-browser/Reynard/JIT/libidevice_ffi.a
+browser/Reynard/ThirdParty/idevice/libidevice_ffi.a
+browser/Reynard/ThirdParty/ZIPFoundation/libZIPFoundation.a
+browser/Reynard/ThirdParty/ZIPFoundation/ZIPFoundation.swiftmodule

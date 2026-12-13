@@ -1,24 +1,21 @@
 diff --git a/js/src/jit/CodeGenerator.cpp b/js/src/jit/CodeGenerator.cpp
-index 31c85d23be83..c0764051cd7c 100644
+index 6961c0f5934f..b9f29b5231f4 100644
 --- a/js/src/jit/CodeGenerator.cpp
 +++ b/js/src/jit/CodeGenerator.cpp
-@@ -4895,7 +4895,9 @@ void CodeGenerator::visitMegamorphicLoadSlotPermissive(
+@@ -5008,7 +5008,7 @@ void CodeGenerator::visitMegamorphicLoadSlotPermissive(
    masm.movePropertyKey(lir->mir()->name(), temp1);
    pushArg(temp2);
    pushArg(temp1);
 -  pushArg(obj);
-+  // REYNARD: emitMegamorphicCacheLookup can clobber |obj| on miss/getter
-+  // paths. Pass the preserved receiver to VM fallback.
 +  pushArg(temp3);
  
    using Fn = bool (*)(JSContext*, HandleObject, HandleId,
                        MegamorphicCacheEntry*, MutableHandleValue);
-@@ -4989,7 +4991,12 @@ void CodeGenerator::visitMegamorphicLoadSlotByValuePermissive(
+@@ -5149,7 +5149,11 @@ void CodeGenerator::visitMegamorphicLoadSlotByValuePermissive(
  
    pushArg(temp2);
    pushArg(idVal);
 +#ifndef JS_CODEGEN_X86
-+  // REYNARD: Same as visitMegamorphicLoadSlotPermissive above.
 +  pushArg(temp3);
 +#else
    pushArg(obj);

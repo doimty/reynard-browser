@@ -1,8 +1,16 @@
 diff --git a/mobile/shared/components/geckoview/GeckoViewPrompt.sys.mjs b/mobile/shared/components/geckoview/GeckoViewPrompt.sys.mjs
-index 51ce0b4bd1b7..9733d36da989 100644
+index 359ef5a15d5c..8573e4cdc675 100644
 --- a/mobile/shared/components/geckoview/GeckoViewPrompt.sys.mjs
 +++ b/mobile/shared/components/geckoview/GeckoViewPrompt.sys.mjs
-@@ -72,6 +72,17 @@ export class PromptFactory {
+@@ -20,6 +20,7 @@ const { debug, warn } = GeckoViewUtils.initLogging("GeckoViewPrompt");
+ export class PromptFactory {
+   constructor() {
+     this.wrappedJSObject = this;
++    this._dateTimeInputs = new WeakSet();
+   }
+ 
+   handleEvent(aEvent) {
+@@ -74,6 +75,17 @@ export class PromptFactory {
      }
  
      const type = target.type;
@@ -20,12 +28,30 @@ index 51ce0b4bd1b7..9733d36da989 100644
      if (type === "month" || type === "week") {
        // TODO(bug 888320, bug 1283382, bug 1283383): Remove this once we
        // support UA widgets for month/week inputs.
-@@ -158,11 +169,22 @@ export class PromptFactory {
+@@ -85,7 +97,7 @@ export class PromptFactory {
+   // Maps the select's list items, as computed by
+   // HTMLSelectElement::GetListItems, onto the native choice items.
+   _generateSelectItems(aElement) {
+-    const win = aElement.documentGlobal;
++    const win = aElement.ownerGlobal || aElement.documentGlobal;
+     let id = 0;
+     const map = {};
+ 
+@@ -119,7 +131,7 @@ export class PromptFactory {
+   }
+ 
+   _handleSelect(aElement, aIsDropDown) {
+-    const win = aElement.documentGlobal;
++    const win = aElement.ownerGlobal || aElement.documentGlobal;
+     const [items] = this._generateSelectItems(aElement);
+ 
+     if (aIsDropDown) {
+@@ -160,11 +172,22 @@ export class PromptFactory {
        mozSystemGroup: true,
      });
  
 +    const elemRect = aElement.getBoundingClientRect();
-+    const winUtils = aElement.ownerGlobal.windowUtils;
++    const winUtils = win.windowUtils;
 +    const screenRect = winUtils.toScreenRectInCSSUnits(
 +      elemRect.left, elemRect.top, elemRect.width, elemRect.height
 +    );
@@ -43,10 +69,17 @@ index 51ce0b4bd1b7..9733d36da989 100644
        },
        result => {
          deferredUpdate.disarm();
-@@ -228,26 +250,36 @@ export class PromptFactory {
+@@ -229,28 +252,43 @@ export class PromptFactory {
+   }
  
    _handleDateTime(aElement) {
-     const win = aElement.ownerGlobal;
+-    const win = aElement.documentGlobal;
++    if (this._dateTimeInputs.has(aElement)) {
++      return;
++    }
++    this._dateTimeInputs.add(aElement);
++
++    const win = aElement.ownerGlobal || aElement.documentGlobal;
 +    const elemRect = aElement.getBoundingClientRect();
 +    const winUtils = win.windowUtils;
 +    const screenRect = winUtils.toScreenRectInCSSUnits(
@@ -57,11 +90,12 @@ index 51ce0b4bd1b7..9733d36da989 100644
 +    );
      const prompt = new lazy.GeckoViewPrompter(win);
  
-     const chromeEventHandler = aElement.ownerGlobal.docShell.chromeEventHandler;
+     const chromeEventHandler =
+       aElement.documentGlobal.docShell.chromeEventHandler;
      const dismissPrompt = () => prompt.dismiss();
 -    // Some controls don't have UA widget (bug 888320)
 +
-+    // REYNARD: If the input has a UA widget (dateTimeBoxElement), notify it that the
++    // If the input has a UA widget (dateTimeBoxElement), notify it that the
 +    // picker is open. Otherwise (called from click before UA widget renders,
 +    // or for types without UA widgets) use a blur listener instead.
      {
@@ -87,7 +121,7 @@ index 51ce0b4bd1b7..9733d36da989 100644
        }
      }
  
-@@ -259,15 +291,16 @@ export class PromptFactory {
+@@ -262,15 +300,16 @@ export class PromptFactory {
          min: aElement.min,
          max: aElement.max,
          step: aElement.step,
@@ -110,7 +144,7 @@ index 51ce0b4bd1b7..9733d36da989 100644
            chromeEventHandler.removeEventListener(
              "MozCloseDateTimePicker",
              dismissPrompt
-@@ -275,6 +308,10 @@ export class PromptFactory {
+@@ -278,6 +317,10 @@ export class PromptFactory {
            dateTimeBoxElement.dispatchEvent(
              new win.CustomEvent("MozSetDateTimePickerState", { detail: false })
            );
@@ -121,12 +155,17 @@ index 51ce0b4bd1b7..9733d36da989 100644
          }
  
          // OK: result
-@@ -292,6 +329,50 @@ export class PromptFactory {
-     );
-   }
- 
+@@ -292,6 +335,52 @@ export class PromptFactory {
+         aElement.value = result.datetime;
+         this._dispatchEvents(aElement);
+       }
++    ).finally(() => {
++      this._dateTimeInputs.delete(aElement);
++    });
++  }
++
 +  _handleColor(aElement) {
-+    const win = aElement.ownerGlobal;
++    const win = aElement.ownerGlobal || aElement.documentGlobal;
 +    const elemRect = aElement.getBoundingClientRect();
 +    const winUtils = win.windowUtils;
 +    const screenRect = winUtils.toScreenRectInCSSUnits(
@@ -166,9 +205,6 @@ index 51ce0b4bd1b7..9733d36da989 100644
 +        aElement.value = result.color;
 +        this._dispatchEvents(aElement);
 +      }
-+    );
-+  }
-+
-   _dispatchEvents(aElement) {
-     // Fire both "input" and "change" events for <select> and <input> for
-     // date/time.
+     );
+   }
+ 

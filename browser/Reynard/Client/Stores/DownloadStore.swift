@@ -6,34 +6,29 @@
 //
 
 import Foundation
-import GeckoView
 import UniformTypeIdentifiers
 import MobileCoreServices
 
-extension Notification.Name {
-    static let downloadStoreDidChange = Notification.Name("me.minh-ton.reynard.download-store-did-change")
-    static let downloadStoreDidStartDownload = Notification.Name("me.minh-ton.reynard.download-store-did-start-download")
-}
-
 struct DownloadStoreSummary {
-    let totalCount: Int
     let activeCount: Int
     let aggregateProgress: Float
     let hasUnviewedCompletedDownloads: Bool
     
     var showsToolbarButton: Bool {
-        activeCount > 0 || (hasUnviewedCompletedDownloads && totalCount > 0)
+        return activeCount > 0 || hasUnviewedCompletedDownloads
     }
 }
 
 struct DownloadStoreSnapshot {
-    let summary: DownloadStoreSummary
     let items: [DownloadItemSnapshot]
 }
 
-struct DownloadItemSnapshot {
+nonisolated struct DownloadItemSnapshot {
     enum State: Equatable {
         case downloading
+        case paused
+        case cancelled
+        case failed
         case completed
     }
     
@@ -41,9 +36,9 @@ struct DownloadItemSnapshot {
     let fileName: String
     let fileURL: URL?
     let sourceURL: URL
-    let originalURL: URL?
     let mimeType: String?
     let state: State
+    let canPause: Bool
     let fileExists: Bool
     let totalBytes: Int64?
     let downloadedBytes: Int64
@@ -51,18 +46,36 @@ struct DownloadItemSnapshot {
     let addedAt: Date
 }
 
-final class DownloadStore: NSObject {
+final class DownloadStore {
     static let shared = DownloadStore()
     
-    struct PendingDownload {
-        let fileName: String
-        fileprivate let startHandler: () -> Void
+    enum PersistedDownloadState: String, Codable {
+        case inProgress = "active"
+        case paused
+        case cancelled
+        case completed
+        case failed
     }
     
-    struct ImportedDownload {
-        let fileURL: URL
+    struct PersistedDownloadEntry: Codable {
+        let id: UUID
+        let fileName: String
+        let relativePath: String
+        let sourceURLString: String
         let mimeType: String?
         let fileSize: Int64
+        let addedAt: Date
+        let isPrivate: Bool?
+        let etag: String?
+        var state: PersistedDownloadState?
+        
+        var effectiveState: PersistedDownloadState {
+            return state ?? .completed
+        }
+        
+        var isUnfinished: Bool {
+            return effectiveState == .inProgress || effectiveState == .paused
+        }
     }
     
     private struct StorageURLs {
@@ -71,88 +84,16 @@ final class DownloadStore: NSObject {
         let manifestFileURL: URL
     }
     
-    private struct PersistedDownloadEntry: Codable {
-        let id: UUID
-        let fileName: String
-        let relativePath: String
-        let sourceURLString: String
-        let originalURLString: String?
-        let mimeType: String?
-        let fileSize: Int64
-        let addedAt: Date
-    }
-    
-    private struct DownloadRequest {
-        let sourceURL: URL
-        let originalURL: URL?
-        let suggestedFileName: String?
-        let mimeType: String?
-        let expectedBytes: Int64?
-        let requestMethod: String?
-        let requestHeaders: [String: String]
-    }
-    
-    private struct ProgressSample {
-        let bytesWritten: Int64
-        let timestamp: TimeInterval
-    }
-    
-    private final class ActiveDownload {
-        let id: UUID
-        let sourceURL: URL
-        let originalURL: URL?
-        let fileName: String
-        let destinationURL: URL
-        let mimeType: String?
-        let addedAt: Date
-        let task: URLSessionDownloadTask
-        var expectedBytes: Int64?
-        var downloadedBytes: Int64
-        var bytesPerSecond: Int64
-        var lastProgressSample: ProgressSample?
-        
-        init(
-            id: UUID,
-            sourceURL: URL,
-            originalURL: URL?,
-            fileName: String,
-            destinationURL: URL,
-            mimeType: String?,
-            addedAt: Date,
-            task: URLSessionDownloadTask,
-            expectedBytes: Int64?
-        ) {
-            self.id = id
-            self.sourceURL = sourceURL
-            self.originalURL = originalURL
-            self.fileName = fileName
-            self.destinationURL = destinationURL
-            self.mimeType = mimeType
-            self.addedAt = addedAt
-            self.task = task
-            self.expectedBytes = expectedBytes
-            self.downloadedBytes = 0
-            self.bytesPerSecond = 0
-        }
-    }
-    
     private let fileManager: FileManager
     private let storage: StorageURLs
-    private let stateQueue = DispatchQueue(label: "com.minh-ton.download-store", qos: .userInitiated)
-    private lazy var session: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 120
-        configuration.timeoutIntervalForResource = 60 * 60
-        return URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
-    }()
+    private let stateQueue = DispatchQueue(label: "com.minh-ton.Reynard.DownloadStore.Queue", qos: .userInitiated)
     
-    private var activeDownloads: [Int: ActiveDownload] = [:]
     private var persistedDownloads: [PersistedDownloadEntry] = []
-    private var hasQueuedProgressNotification = false
-    private var hasUnviewedCompletedDownloads = false
+    private var unviewedDownloadInitiatorIDs: [UUID: UUID] = [:]
     
-    override init() {
+    // MARK: - Lifecycle
+    
+    init() {
         self.fileManager = .default
         
         guard let documentsDirectoryURL = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else {
@@ -172,166 +113,89 @@ final class DownloadStore: NSObject {
             manifestFileURL: manifestFileURL
         )
         
-        super.init()
-        
         stateQueue.sync {
             self.prepareStorageLocked()
             self.loadPersistedDownloadsLocked()
         }
     }
     
-    func snapshot() -> DownloadStoreSnapshot {
+    // MARK: - Downloads
+    
+    var unfinishedEntries: [PersistedDownloadEntry] {
         stateQueue.sync {
-            makeSnapshotLocked()
+            persistedDownloads.filter(\.isUnfinished)
         }
     }
     
-    func prepareDownload(from response: ExternalResponseInfo) -> PendingDownload? {
-        if let localFilePath = response.localFilePath,
-           !localFilePath.isEmpty,
-           let sourceURL = URL(string: response.url) {
-            let fileURL = URL(fileURLWithPath: localFilePath)
-            return PendingDownload(
-                fileName: resolvedFileName(
-                    suggestedFileName: response.filename,
-                    sourceURL: sourceURL,
-                    mimeType: response.mimeType
-                ),
-                startHandler: { [weak self] in
-                    guard let self else {
-                        return
-                    }
-                    _ = self.importDownloadedFile(
-                        from: fileURL,
-                        sourceURL: sourceURL,
-                        suggestedFileName: response.filename,
-                        mimeType: response.mimeType
-                    )
-                }
-            )
-        }
-        
-        guard let sourceURL = URL(string: response.url), isSupportedDownloadURL(sourceURL) else {
-            return nil
-        }
-        
-        let request = DownloadRequest(
-            sourceURL: sourceURL,
-            originalURL: nil,
-            suggestedFileName: response.filename,
-            mimeType: response.mimeType,
-            expectedBytes: response.contentLength,
-            requestMethod: response.requestMethod,
-            requestHeaders: response.requestHeaders
-        )
-        
-        return PendingDownload(
-            fileName: resolvedFileName(
-                suggestedFileName: request.suggestedFileName,
-                sourceURL: request.sourceURL,
-                mimeType: request.mimeType
-            ),
-            startHandler: { [weak self] in
-                self?.enqueueDownload(request)
-            }
-        )
-    }
-    
-    func prepareDownload(from request: SavePdfInfo) -> PendingDownload? {
-        let candidateURLs = [request.url, request.originalUrl].compactMap { $0 }.compactMap(URL.init(string:))
-        guard let sourceURL = candidateURLs.first(where: isSupportedDownloadURL) else {
-            return nil
-        }
-        
-        let downloadRequest = DownloadRequest(
-            sourceURL: sourceURL,
-            originalURL: URL(string: request.originalUrl ?? ""),
-            suggestedFileName: request.filename,
-            mimeType: "application/pdf",
-            expectedBytes: nil,
-            requestMethod: "GET",
-            requestHeaders: [:]
-        )
-        
-        return PendingDownload(
-            fileName: resolvedFileName(
-                suggestedFileName: downloadRequest.suggestedFileName,
-                sourceURL: downloadRequest.sourceURL,
-                mimeType: downloadRequest.mimeType
-            ),
-            startHandler: { [weak self] in
-                self?.enqueueDownload(downloadRequest)
-            }
-        )
-    }
-    
-    func startDownload(_ download: PendingDownload) {
-        download.startHandler()
-    }
-    
-    func importDownloadedFile(
-        from sourceFileURL: URL,
-        sourceURL: URL,
-        suggestedFileName: String?,
-        mimeType: String?
-    ) -> ImportedDownload? {
+    func entry(id: UUID) -> PersistedDownloadEntry? {
         stateQueue.sync {
-            prepareStorageLocked()
-            
-            let fileName = resolvedFileName(
-                suggestedFileName: suggestedFileName,
-                sourceURL: sourceURL,
-                mimeType: mimeType
-            )
-            let destinationURL = makeUniqueDestinationURLLocked(for: fileName)
-            
-            guard importFileLocked(from: sourceFileURL, to: destinationURL) else {
-                return nil
+            persistedDownloads.first { $0.id == id }
+        }
+    }
+    
+    func save(_ entry: PersistedDownloadEntry) {
+        stateQueue.sync {
+            if let index = persistedDownloads.firstIndex(where: { $0.id == entry.id }) {
+                persistedDownloads[index] = entry
+            } else {
+                persistedDownloads.insert(entry, at: 0)
             }
-            
-            let fileSize = resolvedFileSize(at: destinationURL) ?? 0
-            persistedDownloads.insert(
-                PersistedDownloadEntry(
-                    id: UUID(),
-                    fileName: destinationURL.lastPathComponent,
-                    relativePath: destinationURL.lastPathComponent,
-                    sourceURLString: sourceURL.absoluteString,
-                    originalURLString: nil,
-                    mimeType: mimeType,
-                    fileSize: fileSize,
-                    addedAt: Date()
-                ),
-                at: 0
-            )
             savePersistedDownloadsLocked()
-            hasUnviewedCompletedDownloads = true
-            postDidStartDownload()
-            postDidChange()
-            
-            return ImportedDownload(fileURL: destinationURL, mimeType: mimeType, fileSize: fileSize)
         }
     }
     
-    func cancelDownload(id: UUID) {
-        stateQueue.async {
-            guard let active = self.activeDownloads.values.first(where: { $0.id == id }) else {
-                return
+    func existingFileURL(for url: String, etag: String?) -> URL? {
+        stateQueue.sync {
+            persistedDownloads
+                .filter { $0.effectiveState == .completed && $0.sourceURLString == url && $0.etag == etag }
+                .map(fileURL(for:))
+                .last { fileManager.fileExists(atPath: $0.path) }
+        }
+    }
+    
+    func finishedItems() -> [DownloadItemSnapshot] {
+        stateQueue.sync {
+            persistedDownloads.compactMap { entry -> DownloadItemSnapshot? in
+                guard !entry.isUnfinished else {
+                    return nil
+                }
+                
+                let fileURL = fileURL(for: entry)
+                let isCompleted = entry.effectiveState == .completed
+                let itemState: DownloadItemSnapshot.State
+                if entry.effectiveState == .cancelled {
+                    itemState = .cancelled
+                } else if isCompleted {
+                    itemState = .completed
+                } else {
+                    itemState = .failed
+                }
+                return DownloadItemSnapshot(
+                    id: entry.id,
+                    fileName: entry.fileName,
+                    fileURL: isCompleted ? fileURL : nil,
+                    sourceURL: URL(string: entry.sourceURLString) ?? storage.downloadsDirectoryURL,
+                    mimeType: entry.mimeType,
+                    state: itemState,
+                    canPause: false,
+                    fileExists: isCompleted && fileManager.fileExists(atPath: fileURL.path),
+                    totalBytes: isCompleted ? entry.fileSize : nil,
+                    downloadedBytes: isCompleted ? entry.fileSize : 0,
+                    bytesPerSecond: 0,
+                    addedAt: entry.addedAt
+                )
             }
-            
-            self.activeDownloads.removeValue(forKey: active.task.taskIdentifier)
-            active.task.cancel()
-            self.postDidChange()
         }
     }
     
-    func deleteDownloadedItem(id: UUID) {
+    func removeDownload(id: UUID) {
         stateQueue.async {
             guard let index = self.persistedDownloads.firstIndex(where: { $0.id == id }) else {
                 return
             }
             
             let entry = self.persistedDownloads.remove(at: index)
-            let fileURL = self.storage.downloadsDirectoryURL.appendingPathComponent(entry.relativePath, isDirectory: false)
+            let fileURL = self.fileURL(for: entry)
             
             if self.fileManager.fileExists(atPath: fileURL.path) {
                 try? self.fileManager.removeItem(at: fileURL)
@@ -342,12 +206,37 @@ final class DownloadStore: NSObject {
         }
     }
     
-    func clearDownloadHistory(since startDate: Date?) {
+    func clearCompletedDownloadFiles(since startDate: Date? = nil) {
         stateQueue.async {
-            if let startDate {
-                self.persistedDownloads.removeAll { $0.addedAt >= startDate }
+            let removedDownloads = self.persistedDownloads.filter { entry in
+                guard !entry.isUnfinished else {
+                    return false
+                }
+                return startDate.map { entry.addedAt >= $0 } ?? true
+            }
+            let removedIDs = Set(removedDownloads.map(\.id))
+            self.persistedDownloads.removeAll { removedIDs.contains($0.id) }
+            
+            let fileURLs: [URL]
+            if startDate == nil {
+                let unfinishedFileNames = Set(self.persistedDownloads.filter(\.isUnfinished).map(\.relativePath))
+                fileURLs = ((try? self.fileManager.contentsOfDirectory(
+                    at: self.storage.downloadsDirectoryURL,
+                    includingPropertiesForKeys: nil
+                )) ?? []).filter { !unfinishedFileNames.contains($0.lastPathComponent) }
             } else {
-                self.persistedDownloads.removeAll()
+                fileURLs = removedDownloads.map(self.fileURL(for:))
+            }
+            
+            for fileURL in Set(fileURLs) {
+                try? self.fileManager.removeItem(at: fileURL)
+            }
+            
+            if !self.fileManager.fileExists(atPath: self.storage.downloadsDirectoryURL.path) {
+                try? self.fileManager.createDirectory(
+                    at: self.storage.downloadsDirectoryURL,
+                    withIntermediateDirectories: true
+                )
             }
             
             self.savePersistedDownloadsLocked()
@@ -355,119 +244,34 @@ final class DownloadStore: NSObject {
         }
     }
     
-    func markCompletedDownloadsViewed() {
+    // MARK: - Unviewed Downloads
+    
+    func markUnviewed(id: UUID, initiatorID: UUID) {
+        stateQueue.sync {
+            unviewedDownloadInitiatorIDs[id] = initiatorID
+        }
+    }
+    
+    func hasUnviewedDownloads(for initiatorID: UUID) -> Bool {
+        stateQueue.sync {
+            persistedDownloads.contains {
+                unviewedDownloadInitiatorIDs[$0.id] == initiatorID
+            }
+        }
+    }
+    
+    func markCompletedAsViewed() {
         stateQueue.async {
-            guard self.hasUnviewedCompletedDownloads else {
+            guard !self.unviewedDownloadInitiatorIDs.isEmpty else {
                 return
             }
             
-            self.hasUnviewedCompletedDownloads = false
+            self.unviewedDownloadInitiatorIDs.removeAll()
             self.postDidChange()
         }
     }
     
-    private func enqueueDownload(_ request: DownloadRequest) {
-        stateQueue.async {
-            self.prepareStorageLocked()
-            
-            let fileName = self.resolvedFileName(
-                suggestedFileName: request.suggestedFileName,
-                sourceURL: request.sourceURL,
-                mimeType: request.mimeType
-            )
-            let destinationURL = self.makeUniqueDestinationURLLocked(for: fileName)
-            
-            var urlRequest = URLRequest(url: request.sourceURL)
-            if let method = request.requestMethod?.uppercased(), method == "GET" {
-                urlRequest.httpMethod = method
-            }
-            
-            self.applyMirroredHeaders(request.requestHeaders, to: &urlRequest)
-            
-            let task = self.session.downloadTask(with: urlRequest)
-            let active = ActiveDownload(
-                id: UUID(),
-                sourceURL: request.sourceURL,
-                originalURL: request.originalURL,
-                fileName: destinationURL.lastPathComponent,
-                destinationURL: destinationURL,
-                mimeType: request.mimeType,
-                addedAt: Date(),
-                task: task,
-                expectedBytes: request.expectedBytes
-            )
-            
-            self.activeDownloads[task.taskIdentifier] = active
-            task.resume()
-            self.postDidStartDownload()
-            self.postDidChange()
-        }
-    }
-    
-    private func makeSnapshotLocked() -> DownloadStoreSnapshot {
-        let activeItems = activeDownloads.values
-            .map { active in
-                DownloadItemSnapshot(
-                    id: active.id,
-                    fileName: active.fileName,
-                    fileURL: nil,
-                    sourceURL: active.sourceURL,
-                    originalURL: active.originalURL,
-                    mimeType: active.mimeType,
-                    state: .downloading,
-                    fileExists: true,
-                    totalBytes: active.expectedBytes,
-                    downloadedBytes: active.downloadedBytes,
-                    bytesPerSecond: active.bytesPerSecond,
-                    addedAt: active.addedAt
-                )
-            }
-            .sorted { $0.addedAt > $1.addedAt }
-        
-        let completedItems = persistedDownloads
-            .map { entry in
-                let fileURL = storage.downloadsDirectoryURL.appendingPathComponent(entry.relativePath, isDirectory: false)
-                return DownloadItemSnapshot(
-                    id: entry.id,
-                    fileName: entry.fileName,
-                    fileURL: fileURL,
-                    sourceURL: URL(string: entry.sourceURLString) ?? storage.downloadsDirectoryURL,
-                    originalURL: entry.originalURLString.flatMap(URL.init(string:)),
-                    mimeType: entry.mimeType,
-                    state: .completed,
-                    fileExists: fileManager.fileExists(atPath: fileURL.path),
-                    totalBytes: entry.fileSize,
-                    downloadedBytes: entry.fileSize,
-                    bytesPerSecond: 0,
-                    addedAt: entry.addedAt
-                )
-            }
-        
-        return DownloadStoreSnapshot(summary: makeSummaryLocked(), items: activeItems + completedItems)
-    }
-    
-    private func makeSummaryLocked() -> DownloadStoreSummary {
-        let activeItems = Array(activeDownloads.values)
-        let totalExpectedBytes = activeItems.reduce(Int64(0)) { partialResult, item in
-            partialResult + max(item.expectedBytes ?? 0, 0)
-        }
-        let totalDownloadedBytes = activeItems.reduce(Int64(0)) { partialResult, item in
-            partialResult + min(item.downloadedBytes, item.expectedBytes ?? item.downloadedBytes)
-        }
-        let aggregateProgress: Float
-        if totalExpectedBytes > 0 {
-            aggregateProgress = Float(totalDownloadedBytes) / Float(totalExpectedBytes)
-        } else {
-            aggregateProgress = 0
-        }
-        
-        return DownloadStoreSummary(
-            totalCount: persistedDownloads.count + activeItems.count,
-            activeCount: activeItems.count,
-            aggregateProgress: min(max(aggregateProgress, 0), 1),
-            hasUnviewedCompletedDownloads: hasUnviewedCompletedDownloads
-        )
-    }
+    // MARK: - Persistence
     
     private func prepareStorageLocked() {
         try? fileManager.createDirectory(at: storage.downloadsDirectoryURL, withIntermediateDirectories: true)
@@ -494,8 +298,8 @@ final class DownloadStore: NSObject {
             return
         }
         
-        if let decoded = try? JSONDecoder().decode([PersistedDownloadEntry].self, from: data) {
-            persistedDownloads = decoded.sorted { $0.addedAt > $1.addedAt }
+        if let entries = try? JSONDecoder().decode([PersistedDownloadEntry].self, from: data) {
+            persistedDownloads = entries.sorted { $0.addedAt > $1.addedAt }
             return
         }
         
@@ -511,9 +315,27 @@ final class DownloadStore: NSObject {
         try? data.write(to: storage.manifestFileURL, options: .atomic)
     }
     
-    private func resolvedFileName(suggestedFileName: String?, sourceURL: URL, mimeType: String?) -> String {
-        let fallbackName = sourceURL.lastPathComponent.isEmpty ? "Download" : sourceURL.lastPathComponent
-        let initialName = sanitizeFileName(suggestedFileName ?? fallbackName)
+    // MARK: - Files
+    
+    var availableCapacity: Int64? {
+        return try? storage.downloadsDirectoryURL
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage
+    }
+    
+    func fileURL(for entry: PersistedDownloadEntry) -> URL {
+        return storage.downloadsDirectoryURL.appendingPathComponent(entry.relativePath, isDirectory: false)
+    }
+    
+    func resolvedFileName(
+        suggestedFileName: String?,
+        sourceURL: URL,
+        mimeType: String?
+    ) -> String {
+        let initialName = sanitizedFileName(
+            suggestedFileName: suggestedFileName,
+            sourceURL: sourceURL
+        )
         
         guard URL(fileURLWithPath: initialName).pathExtension.isEmpty,
               let mimeType,
@@ -532,75 +354,42 @@ final class DownloadStore: NSObject {
         return "\(initialName).\(preferredExtension)"
     }
     
-    private func sanitizeFileName(_ value: String) -> String {
-        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let invalidCharacters = CharacterSet(charactersIn: "/:\n\r")
-        let sanitized = trimmedValue
-            .components(separatedBy: invalidCharacters)
-            .filter { !$0.isEmpty }
-            .joined(separator: "-")
-        
-        return sanitized.isEmpty ? "Download" : sanitized
-    }
-    
-    private func makeUniqueDestinationURLLocked(for fileName: String) -> URL {
-        let candidateURL = storage.downloadsDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
-        let activeNames = Set(activeDownloads.values.map { $0.destinationURL.lastPathComponent.lowercased() })
-        
-        guard !fileManager.fileExists(atPath: candidateURL.path), !activeNames.contains(fileName.lowercased()) else {
-            let fileURL = URL(fileURLWithPath: fileName)
-            let baseName = fileURL.deletingPathExtension().lastPathComponent
-            let extensionName = fileURL.pathExtension
+    func makeUniqueDestinationURL(for fileName: String) -> URL {
+        stateQueue.sync {
+            prepareStorageLocked()
             
-            for index in 2...10_000 {
-                let candidateName: String
-                if extensionName.isEmpty {
-                    candidateName = "\(baseName) \(index)"
-                } else {
-                    candidateName = "\(baseName) \(index).\(extensionName)"
+            let candidateURL = storage.downloadsDirectoryURL.appendingPathComponent(fileName, isDirectory: false)
+            let activeNames = Set(
+                persistedDownloads.filter(\.isUnfinished).map { $0.relativePath.lowercased() }
+            )
+            
+            guard !fileManager.fileExists(atPath: candidateURL.path), !activeNames.contains(fileName.lowercased()) else {
+                let fileURL = URL(fileURLWithPath: fileName)
+                let baseName = fileURL.deletingPathExtension().lastPathComponent
+                let extensionName = fileURL.pathExtension
+                
+                for index in 2...10_000 {
+                    let candidateName: String
+                    if extensionName.isEmpty {
+                        candidateName = "\(baseName) \(index)"
+                    } else {
+                        candidateName = "\(baseName) \(index).\(extensionName)"
+                    }
+                    
+                    let duplicateURL = storage.downloadsDirectoryURL.appendingPathComponent(candidateName, isDirectory: false)
+                    if !fileManager.fileExists(atPath: duplicateURL.path), !activeNames.contains(candidateName.lowercased()) {
+                        return duplicateURL
+                    }
                 }
                 
-                let duplicateURL = storage.downloadsDirectoryURL.appendingPathComponent(candidateName, isDirectory: false)
-                if !fileManager.fileExists(atPath: duplicateURL.path), !activeNames.contains(candidateName.lowercased()) {
-                    return duplicateURL
-                }
+                return storage.downloadsDirectoryURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
             }
             
-            return storage.downloadsDirectoryURL.appendingPathComponent(UUID().uuidString, isDirectory: false)
-        }
-        
-        return candidateURL
-    }
-    
-    private func applyMirroredHeaders(_ headers: [String: String], to request: inout URLRequest) {
-        let allowedHeaders: Set<String> = [
-            "accept",
-            "accept-language",
-            "authorization",
-            "cookie",
-            "origin",
-            "referer",
-            "user-agent",
-        ]
-        
-        for (header, value) in headers {
-            guard allowedHeaders.contains(header.lowercased()) else {
-                continue
-            }
-            
-            request.setValue(value, forHTTPHeaderField: header)
+            return candidateURL
         }
     }
     
-    private func isSupportedDownloadURL(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else {
-            return false
-        }
-        
-        return scheme == "http" || scheme == "https"
-    }
-    
-    private func importFileLocked(from sourceURL: URL, to destinationURL: URL) -> Bool {
+    func importFile(from sourceURL: URL, to destinationURL: URL) -> Bool {
         guard fileManager.fileExists(atPath: sourceURL.path) else {
             return false
         }
@@ -624,44 +413,7 @@ final class DownloadStore: NSObject {
         }
     }
     
-    private func completeDownload(taskIdentifier: Int, temporaryLocation: URL) {
-        guard let active = activeDownloads.removeValue(forKey: taskIdentifier) else {
-            return
-        }
-        
-        prepareStorageLocked()
-        
-        do {
-            if fileManager.fileExists(atPath: active.destinationURL.path) {
-                try fileManager.removeItem(at: active.destinationURL)
-            }
-            
-            try fileManager.moveItem(at: temporaryLocation, to: active.destinationURL)
-            let fileSize = resolvedFileSize(at: active.destinationURL) ?? active.downloadedBytes
-            
-            persistedDownloads.insert(
-                PersistedDownloadEntry(
-                    id: active.id,
-                    fileName: active.fileName,
-                    relativePath: active.destinationURL.lastPathComponent,
-                    sourceURLString: active.sourceURL.absoluteString,
-                    originalURLString: active.originalURL?.absoluteString,
-                    mimeType: active.mimeType,
-                    fileSize: fileSize,
-                    addedAt: active.addedAt
-                ),
-                at: 0
-            )
-            savePersistedDownloadsLocked()
-            hasUnviewedCompletedDownloads = true
-        } catch {
-            try? fileManager.removeItem(at: temporaryLocation)
-        }
-        
-        postDidChange(throttled: true)
-    }
-    
-    private func resolvedFileSize(at url: URL) -> Int64? {
+    func resolvedFileSize(at url: URL) -> Int64? {
         guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let size = attributes[.size] as? NSNumber else {
             return nil
@@ -670,114 +422,36 @@ final class DownloadStore: NSObject {
         return size.int64Value
     }
     
-    private func updateProgress(
-        taskIdentifier: Int,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        guard let active = activeDownloads[taskIdentifier] else {
-            return
+    private func sanitizedFileName(suggestedFileName: String?, sourceURL: URL) -> String {
+        let fallbackName = sourceURL.lastPathComponent.isEmpty
+        ? NSLocalizedString("Download", comment: "")
+        : sourceURL.lastPathComponent
+        let candidateName: String
+        if let suggestedFileName = suggestedFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !suggestedFileName.isEmpty {
+            candidateName = suggestedFileName
+        } else {
+            candidateName = fallbackName
         }
-        
-        active.downloadedBytes = totalBytesWritten
-        if totalBytesExpectedToWrite > 0 {
-            active.expectedBytes = totalBytesExpectedToWrite
-        }
-        
-        let now = ProcessInfo.processInfo.systemUptime
-        if let previousSample = active.lastProgressSample {
-            let deltaTime = max(now - previousSample.timestamp, 0.001)
-            let deltaBytes = max(totalBytesWritten - previousSample.bytesWritten, 0)
-            let instantaneousSpeed = Int64(Double(deltaBytes) / deltaTime)
-            if active.bytesPerSecond == 0 {
-                active.bytesPerSecond = instantaneousSpeed
-            } else {
-                let smoothedSpeed = (Double(active.bytesPerSecond) * 0.65) + (Double(instantaneousSpeed) * 0.35)
-                active.bytesPerSecond = Int64(smoothedSpeed)
-            }
-        }
-        active.lastProgressSample = ProgressSample(bytesWritten: totalBytesWritten, timestamp: now)
-        
-        postDidChange()
+        return sanitizeFileName(candidateName)
     }
     
-    private func failDownload(taskIdentifier: Int) {
-        guard activeDownloads.removeValue(forKey: taskIdentifier) != nil else {
-            return
-        }
+    private func sanitizeFileName(_ value: String) -> String {
+        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let invalidCharacters = CharacterSet(charactersIn: "/:\n\r")
+        let sanitized = trimmedValue
+            .components(separatedBy: invalidCharacters)
+            .filter { !$0.isEmpty }
+            .joined(separator: "-")
         
-        postDidChange()
+        return sanitized.isEmpty ? NSLocalizedString("Download", comment: "") : sanitized
     }
     
-    private func postDidChange(throttled: Bool = false) {
-        if throttled {
-            guard !hasQueuedProgressNotification else {
-                return
-            }
-            
-            hasQueuedProgressNotification = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                guard let self else {
-                    return
-                }
-                
-                self.stateQueue.async {
-                    self.hasQueuedProgressNotification = false
-                    DispatchQueue.main.async {
-                        NotificationCenter.default.post(name: .downloadStoreDidChange, object: self)
-                    }
-                }
-            }
-            return
-        }
-        
+    // MARK: - Notifications
+    
+    private func postDidChange() {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .downloadStoreDidChange, object: self)
-        }
-    }
-    
-    private func postDidStartDownload() {
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .downloadStoreDidStartDownload, object: self)
-        }
-    }
-}
-
-extension DownloadStore: URLSessionDownloadDelegate {
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
-    ) {
-        stateQueue.async {
-            self.updateProgress(
-                taskIdentifier: downloadTask.taskIdentifier,
-                totalBytesWritten: totalBytesWritten,
-                totalBytesExpectedToWrite: totalBytesExpectedToWrite
-            )
-        }
-    }
-    
-    func urlSession(
-        _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
-    ) {
-        stateQueue.sync {
-            self.completeDownload(taskIdentifier: downloadTask.taskIdentifier, temporaryLocation: location)
-        }
-    }
-    
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error else {
-            return
-        }
-        
-        stateQueue.async {
-            _ = error
-            self.failDownload(taskIdentifier: task.taskIdentifier)
         }
     }
 }

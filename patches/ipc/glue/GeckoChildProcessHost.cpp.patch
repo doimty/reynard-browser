@@ -1,8 +1,8 @@
 diff --git a/ipc/glue/GeckoChildProcessHost.cpp b/ipc/glue/GeckoChildProcessHost.cpp
-index 40d2ad7a79fd..3a4f1325e0d0 100644
+index d3eb836cfd8a..91c2afd32b41 100644
 --- a/ipc/glue/GeckoChildProcessHost.cpp
 +++ b/ipc/glue/GeckoChildProcessHost.cpp
-@@ -32,6 +32,13 @@
+@@ -34,6 +34,13 @@
  #include "prenv.h"
  #include "prerror.h"
  
@@ -16,7 +16,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
  #if defined(MOZ_SANDBOX)
  #  include "mozilla/SandboxSettings.h"
  #  include "nsAppDirectoryServiceDefs.h"
-@@ -98,6 +105,8 @@
+@@ -101,6 +108,8 @@
  #include "nscore.h"  // for NS_FREE_PERMANENT_DATA
  #include "nsIThread.h"
  
@@ -25,14 +25,11 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
  using mozilla::MonitorAutoLock;
  using mozilla::Preferences;
  using mozilla::StaticMutexAutoLock;
-@@ -127,13 +136,53 @@ extern char** environ;
- namespace mozilla {
- namespace ipc {
+@@ -132,15 +141,52 @@ namespace ipc {
+ 
+ LazyLogModule gChildProcessLifecycleLog("ChildProcessLifecycle");
  
 +#ifdef XP_IOS
-+// REYNARD: Track one bootstrap signal pipe per child pid so the Swift host can
-+// report whether the iOS JIT attach workflow actually succeeded before the
-+// child enables SpiderMonkey JIT execution.
 +static StaticMutex sChildJITPipeMutex;
 +static std::unordered_map<int32_t, UniqueFileHandle> sChildJITPipeWriters;
 +
@@ -40,9 +37,10 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
 +
 +namespace widget {
 +
-+void ReportJITStatusForChild(int32_t aPid, bool aEnabled, bool aHasTXM26) {
++void ReportJITStatusForChild(int32_t aPid, bool aEnabled,
++                             JITRuntimeInfo aRuntimeInfo) {
 +  UniqueFileHandle writePipe;
-+  
++
 +  {
 +    StaticMutexAutoLock lock(ipc::sChildJITPipeMutex);
 +    auto it = ipc::sChildJITPipeWriters.find(aPid);
@@ -59,7 +57,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
 +
 +  const ChildJITStatus status = {
 +      uint8_t(aEnabled ? 1 : 0),
-+      uint8_t(aHasTXM26 ? 1 : 0),
++      aRuntimeInfo,
 +  };
 +  write(writePipe.get(), &status, sizeof(status));
 +}
@@ -78,9 +76,11 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
 -  Maybe<ExtensionKitProcess> mExtensionKitProcess;
 +  Maybe<NSExtensionProcess> mNSExtensionProcess;
    DarwinObjectPtr<xpc_connection_t> mXPCConnection;
-   UniqueBEProcessCapabilityGrant mForegroundCapabilityGrant;
+-  UniqueBEProcessCapabilityGrant mForegroundCapabilityGrant;
  #endif
-@@ -352,6 +401,7 @@ class IosProcessLauncher : public PosixProcessLauncher {
+ #if defined(XP_WIN) && defined(MOZ_SANDBOX)
+   UniquePtr<SandboxBroker> mSandboxBroker;
+@@ -358,6 +404,7 @@ class IosProcessLauncher : public PosixProcessLauncher {
    virtual RefPtr<ProcessLaunchPromise> DoLaunch() override;
  
    DarwinObjectPtr<xpc_object_t> mBootstrapMessage;
@@ -88,10 +88,13 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
  };
  typedef IosProcessLauncher ProcessLauncher;
  #  else
-@@ -432,8 +482,8 @@ GeckoChildProcessHost::~GeckoChildProcessHost() {
-     if (mForegroundCapabilityGrant) {
-       mForegroundCapabilityGrant.reset();
+@@ -439,11 +486,8 @@ GeckoChildProcessHost::~GeckoChildProcessHost() {
      }
+ #endif
+ #if defined(XP_IOS)
+-    if (mForegroundCapabilityGrant) {
+-      mForegroundCapabilityGrant.reset();
+-    }
 -    if (mExtensionKitProcess) {
 -      mExtensionKitProcess->Invalidate();
 +    if (mNSExtensionProcess) {
@@ -99,24 +102,48 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
      }
      if (mXPCConnection) {
        xpc_connection_cancel(mXPCConnection.get());
-@@ -785,7 +835,7 @@ bool GeckoChildProcessHost::AsyncLaunch(
+@@ -493,6 +537,11 @@ task_t GeckoChildProcessHost::GetChildTask() {
+   mozilla::AutoReadLock handleLock(mHandleLock);
+   return mChildTask;
+ }
++#elif defined(XP_IOS)
++DarwinObjectPtr<xpc_connection_t> GeckoChildProcessHost::GetChildConnection() {
++  mozilla::AutoReadLock handleLock(mHandleLock);
++  return mXPCConnection;
++}
+ #endif
+ 
+ #ifdef MOZ_WIDGET_COCOA
+@@ -925,10 +974,8 @@ bool GeckoChildProcessHost::AsyncLaunch(
                      this->mChildTask = aResults.mChildTask;
  #endif
  #ifdef XP_IOS
 -                    this->mExtensionKitProcess = aResults.mExtensionKitProcess;
 +                    this->mNSExtensionProcess = aResults.mNSExtensionProcess;
                      this->mXPCConnection = aResults.mXPCConnection;
-                     this->mForegroundCapabilityGrant =
-                         std::move(aResults.mForegroundCapabilityGrant);
-@@ -931,6 +981,7 @@ bool GeckoChildProcessHost::InitializeChannel(
+-                    this->mForegroundCapabilityGrant =
+-                        std::move(aResults.mForegroundCapabilityGrant);
+ #endif
+ 
+                     if (mNodeChannel) {
+@@ -979,7 +1026,7 @@ bool GeckoChildProcessHost::AsyncLaunch(
+ #if defined(XP_WIN)
+                     "%s,0x%lx,%s",
+ #else
+-                    "%s,%ld,%s",
++        "%s,%ld,%s",
+ #endif
+                     aError.FunctionName().get(), aError.ErrorCode(),
+                     XRE_GeckoProcessTypeToString(mProcessType));
+@@ -1065,6 +1112,7 @@ bool GeckoChildProcessHost::InitializeChannel(
  
  void GeckoChildProcessHost::SetAlreadyDead() {
    mozilla::AutoWriteLock handleLock(mHandleLock);
 +
    if (mChildProcessHandle &&
        mChildProcessHandle != base::kInvalidProcessHandle) {
-     base::CloseProcessHandle(mChildProcessHandle);
-@@ -939,6 +990,30 @@ void GeckoChildProcessHost::SetAlreadyDead() {
+     // The destructor logs this too, but only one of the two runs, as both are
+@@ -1081,6 +1129,27 @@ void GeckoChildProcessHost::SetAlreadyDead() {
    mChildProcessHandle = 0;
  }
  
@@ -124,9 +151,6 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
 +void GeckoChildProcessHost::ForceInvalidateForTermination() {
 +  mozilla::AutoWriteLock handleLock(mHandleLock);
 +
-+  if (mForegroundCapabilityGrant) {
-+    mForegroundCapabilityGrant.reset();
-+  }
 +  if (mNSExtensionProcess) {
 +    mNSExtensionProcess->Invalidate();
 +    mNSExtensionProcess.reset();
@@ -147,26 +171,22 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
  void BaseProcessLauncher::GetChildLogName(const char* origLogName,
                                            nsACString& buffer) {
  #ifdef XP_WIN
-@@ -1398,20 +1473,26 @@ Result<Ok, LaunchError> IosProcessLauncher::DoSetup() {
+@@ -1534,18 +1603,24 @@ Result<Ok, LaunchError> IosProcessLauncher::DoSetup() {
  }
  
  RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
 -  ExtensionKitProcess::Kind kind = ExtensionKitProcess::Kind::WebContent;
 -  if (mProcessType == GeckoProcessType_GPU) {
 -    kind = ExtensionKitProcess::Kind::Rendering;
--  } else if (mProcessType == GeckoProcessType_Socket) {
--    kind = ExtensionKitProcess::Kind::Networking;
 -  }
 -
-+  // REYNARD: Use the iOS extension-backed process launcher path and bootstrap
-+  // child processes over libxpc.
    DarwinObjectPtr<xpc_object_t> bootstrapMessage =
 -      AdoptDarwinObject(xpc_dictionary_create_empty());
 +      AdoptDarwinObject(xpc_dictionary_create(nullptr, nullptr, 0));
    xpc_dictionary_set_string(bootstrapMessage.get(), "message-name",
                              "bootstrap");
  
-+  // REYNARD: Pass a dedicated readiness pipe to each child so it can block
++  // Pass a dedicated readiness pipe to each child so it can block
 +  // JIT startup until the host-side attach flow reports success or failure.
 +  int jitReadyPipe[2] = {-1, -1};
 +  if (pipe(jitReadyPipe) != 0) {
@@ -183,7 +203,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
    for (auto& [envKey, envValue] : mLaunchOptions->env_map) {
      xpc_dictionary_set_string(environDict.get(), envKey.c_str(),
                                envValue.c_str());
-@@ -1424,7 +1505,7 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
+@@ -1558,7 +1633,7 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
    xpc_dictionary_set_fd(bootstrapMessage.get(), "stderr", STDERR_FILENO);
  
    DarwinObjectPtr<xpc_object_t> argsArray =
@@ -192,7 +212,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
    for (auto& argv : mChildArgs.mArgs) {
      xpc_array_set_string(argsArray.get(), XPC_ARRAY_APPEND, argv.c_str());
    }
-@@ -1432,7 +1513,7 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
+@@ -1566,7 +1641,7 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
    xpc_dictionary_set_value(bootstrapMessage.get(), "argv", argsArray.get());
  
    DarwinObjectPtr<xpc_object_t> fdsArray =
@@ -201,7 +221,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
    for (auto& file : mChildArgs.mFiles) {
      xpc_array_set_fd(fdsArray.get(), XPC_ARRAY_APPEND, file.get());
    }
-@@ -1440,12 +1521,12 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
+@@ -1574,12 +1649,12 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
    xpc_dictionary_set_value(bootstrapMessage.get(), "fds", fdsArray.get());
  
    DarwinObjectPtr<xpc_object_t> sendRightsArray =
@@ -216,7 +236,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
      xpc_dictionary_set_mach_send(sendRightWrapper.get(), "port",
                                   sendRight.get());
      xpc_array_set_value(sendRightsArray.get(), XPC_ARRAY_APPEND,
-@@ -1457,34 +1538,36 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
+@@ -1591,34 +1666,39 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
                             sendRightsArray.get());
  
    auto promise = MakeRefPtr<ProcessLaunchPromise::Private>(__func__);
@@ -226,11 +246,16 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
 -                                              Result<ExtensionKitProcess,
 -                                                     LaunchError>&& result) {
 +  auto didSettle = std::make_shared<std::atomic<bool>>(false);
-+  NSExtensionProcess::StartProcess([self = RefPtr{this}, promise, didSettle,
-+                                    bootstrapMessage =
-+                                        std::move(bootstrapMessage)](
-+                                       Result<NSExtensionProcess, LaunchError>&&
-+                                           result) {
++
++  bool isContent = mProcessType == GeckoProcessType_Content;
++
++  NSExtensionProcess::StartProcess(isContent, [self = RefPtr{this}, promise,
++                                               didSettle,
++                                               bootstrapMessage =
++                                                   std::move(bootstrapMessage)](
++                                                  Result<NSExtensionProcess,
++                                                         LaunchError>&&
++                                                      result) {
      if (result.isErr()) {
 -      CHROMIUM_LOG(ERROR) << "ExtensionKitProcess::StartProcess failed";
 -      promise->Reject(result.unwrapErr(), __func__);
@@ -242,9 +267,9 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
      }
  
      auto process = result.unwrap();
+-    self->mResults.mForegroundCapabilityGrant =
+-        process.GrantForegroundCapability();
 +    auto settleState = didSettle;
-     self->mResults.mForegroundCapabilityGrant =
-         process.GrantForegroundCapability();
      self->mResults.mXPCConnection = process.MakeLibXPCConnection();
 -    self->mResults.mExtensionKitProcess = Some(std::move(process));
 -
@@ -272,7 +297,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
  
      // Send our bootstrap message to the content and wait for it to reply with
      // the task port before resolving.
-@@ -1494,22 +1577,28 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
+@@ -1628,22 +1708,28 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
      xpc_connection_send_message_with_reply(
          self->mResults.mXPCConnection.get(), bootstrapMessage.get(), nullptr,
          ^(xpc_object_t reply) {
@@ -310,7 +335,7 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
              return;
            }
  
-@@ -1522,10 +1611,30 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
+@@ -1656,10 +1742,30 @@ RefPtr<ProcessLaunchPromise> IosProcessLauncher::DoLaunch() {
            // this point, so we should be able to trust it.
            pid_t pid =
                static_cast<pid_t>(xpc_dictionary_get_int64(reply, "pid"));
@@ -323,15 +348,15 @@ index 40d2ad7a79fd..3a4f1325e0d0 100644
 +                  static_cast<int>(pid), processType);
 +          fflush(stderr);
 +
-+          // REYNARD: Register pipe
++          // Register pipe
 +          {
 +            StaticMutexAutoLock lock(sChildJITPipeMutex);
 +            sChildJITPipeWriters.insert_or_assign(
-+              static_cast<int32_t>(pid),
-+              std::move(self->mJITReadySignalWriteFd));
++                static_cast<int32_t>(pid),
++                std::move(self->mJITReadySignalWriteFd));
 +          }
 +
-+          // REYNARD: Notify child process start
++          // Notify child process start
 +          mozilla::widget::NotifyChildProcessStarted(static_cast<int32_t>(pid),
 +                                                     processType);
  
