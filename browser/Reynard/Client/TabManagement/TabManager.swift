@@ -161,7 +161,7 @@ final class TabManager: NSObject {
     var tabsPlayingAudio: [Tab] {
         return (regularTabs + privateTabs).filter { $0.state.isPlayingAudio }
     }
-
+    
     var openerTab: Tab? {
         guard let tab = selectedTab,
               !tab.isPrivate,
@@ -397,14 +397,35 @@ final class TabManager: NSObject {
         
         if Prefs.HomepageSettings.openingScreen == .lastTab,
            sessionManager.isForeground {
-            restoreTabIfNeeded(selectedTab)
+            restoreTabIfNeeded(selectedTab, showsThumbnail: false)
             sessionManager.open(selectedTab.session)
         }
+        
+        (regularTabs + privateTabs).forEach(loadRestoredThumbnail)
         
         delegate?.tabManagerDidChangeTabs(self)
         
         selectTab(selectedTab)
         return true
+    }
+    
+    private func loadRestoredThumbnail(of tab: Tab) {
+        guard tab.thumbnail == nil else {
+            return
+        }
+        
+        store.loadThumbnail(for: tab.id) { [weak self, weak tab] thumbnail in
+            guard let self,
+                  let tab,
+                  let thumbnail,
+                  tab.thumbnail == nil,
+                  self.index(of: tab) != nil else {
+                return
+            }
+            
+            tab.thumbnail = thumbnail
+            self.notifyUpdate(for: tab, reason: .thumbnail)
+        }
     }
     
     private func makeRestoredTab(from snapshot: TabManagementStore.TabSnapshot, isPrivate: Bool) -> Tab {
@@ -424,7 +445,6 @@ final class TabManager: NSObject {
             url: snapshot.url,
             createdAt: snapshot.createdAt,
             favicon: faviconStore.cachedFavicon(for: snapshot.url),
-            thumbnail: snapshot.thumbnail,
             isMuted: snapshot.isMuted,
             isPrivate: isPrivate
         )
@@ -946,7 +966,7 @@ final class TabManager: NSObject {
         }
     }
     
-    private func restoreTabIfNeeded(_ tab: Tab) {
+    private func restoreTabIfNeeded(_ tab: Tab, showsThumbnail: Bool = true) {
         switch tab.state.restoreState {
         case .pendingSession:
             guard let sessionState = tab.state.tabSessionState else {
@@ -963,7 +983,8 @@ final class TabManager: NSObject {
             return
         }
         
-        guard let thumbnail = tab.thumbnail else {
+        guard showsThumbnail,
+              let thumbnail = tab.thumbnail else {
             return
         }
         
@@ -1257,7 +1278,16 @@ final class TabManager: NSObject {
         }
         
         tab.thumbnail = image
-        store.persistThumbnail(image, for: tab.id)
+        store.persistThumbnail(image, for: tab.id) { [weak self, weak tab] storedThumbnail in
+            guard let self,
+                  let tab,
+                  tab.thumbnail === image else {
+                return
+            }
+            
+            tab.thumbnail = storedThumbnail
+            self.notifyUpdate(for: tab, reason: .thumbnail)
+        }
         notifyUpdate(for: tab, reason: .thumbnail)
     }
     

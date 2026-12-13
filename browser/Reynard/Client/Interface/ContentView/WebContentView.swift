@@ -42,16 +42,13 @@ final class WebContentView: UIView, UIScrollViewDelegate {
     private let webView = GeckoView()
     private let pageBackgroundView = UIView()
     private let restorationThumbnailView = UIImageView()
+    private var restorationThumbnailHeightConstraint: NSLayoutConstraint?
     private let errorView = WebContentErrorView()
     private let scrollToTopTriggerView = UIScrollView() // For scrolling up when tap the iOS status bar
     private let refreshIndicatorContainer = UIView()
     private let refreshIndicator = UIActivityIndicatorView(style: .large)
     
-    var historySwipeDirectionsProvider: (() -> GeckoEdgeSwipeDirections)?
-    var onHistorySwipeDidStart: ((GeckoEdgeSwipeDirections) -> Void)?
-    var onHistorySwipeDidUpdate: ((CGFloat) -> Void)?
-    var onHistorySwipeDidComplete: ((GeckoEdgeSwipeDirections) -> Void)?
-    var onHistorySwipeDidEnd: (() -> Void)?
+    weak var navigationGestureController: NavigationGestureController?
     var onVerticalScroll: ((CGFloat, CGFloat) -> Void)?
     
     var keyCommandDelegate: GeckoViewKeyCommandDelegate? {
@@ -152,7 +149,6 @@ final class WebContentView: UIView, UIScrollViewDelegate {
             restorationThumbnailView.topAnchor.constraint(equalTo: contentContainerView.topAnchor),
             restorationThumbnailView.leadingAnchor.constraint(equalTo: contentContainerView.leadingAnchor),
             restorationThumbnailView.trailingAnchor.constraint(equalTo: contentContainerView.trailingAnchor),
-            restorationThumbnailView.bottomAnchor.constraint(equalTo: contentContainerView.bottomAnchor),
             
             errorView.leadingAnchor.constraint(equalTo: leadingAnchor),
             errorView.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -237,6 +233,7 @@ final class WebContentView: UIView, UIScrollViewDelegate {
         restorationThumbnailView.layer.removeAllAnimations()
         guard fadesOut else {
             restorationThumbnailView.image = image
+            updateRestorationThumbnailHeight()
             restorationThumbnailView.alpha = 1
             restorationThumbnailView.isHidden = image == nil
             return
@@ -252,6 +249,17 @@ final class WebContentView: UIView, UIScrollViewDelegate {
             self.restorationThumbnailView.image = nil
             self.restorationThumbnailView.isHidden = true
         }
+    }
+    
+    private func updateRestorationThumbnailHeight() {
+        restorationThumbnailHeightConstraint?.isActive = false
+        let imageSize = restorationThumbnailView.image?.size ?? .zero
+        let aspectRatio = imageSize.width > 0 ? imageSize.height / imageSize.width : 0
+        restorationThumbnailHeightConstraint = restorationThumbnailView.heightAnchor.constraint(
+            equalTo: restorationThumbnailView.widthAnchor,
+            multiplier: aspectRatio
+        )
+        restorationThumbnailHeightConstraint?.isActive = true
     }
     
     func resetScrollTracking() {
@@ -311,6 +319,7 @@ final class WebContentView: UIView, UIScrollViewDelegate {
         
         let format = UIGraphicsImageRendererFormat.preferred()
         format.scale *= TabThumbnailController.thumbnailScale
+        format.preferredRange = .standard
         guard errorView.isHidden, let session = webView.session else {
             completion(UIGraphicsImageRenderer(size: captureBounds.size, format: format).image { _ in
                 contentContainerView.drawHierarchy(in: captureBounds, afterScreenUpdates: false)
@@ -556,23 +565,23 @@ extension WebContentView: GeckoViewInteractionDelegate {
     }
     
     func allowedEdgeSwipeDirections() -> GeckoEdgeSwipeDirections {
-        return historySwipeDirectionsProvider?() ?? []
+        return navigationGestureController?.allowedTrackpadDirections ?? []
     }
     
-    func edgeSwipeDidStart(_ direction: GeckoEdgeSwipeDirections) {
-        onHistorySwipeDidStart?(direction)
+    func edgeSwipeDidBegin(_ direction: GeckoEdgeSwipeDirections) {
+        navigationGestureController?.beginTrackpadGesture(direction)
     }
     
-    func edgeSwipeDidUpdate(_ progress: Double) {
-        onHistorySwipeDidUpdate?(CGFloat(progress))
+    func edgeSwipeDidChange(_ translation: CGPoint, timestamp: TimeInterval) {
+        navigationGestureController?.changeTrackpadGesture(translation: translation, timestamp: timestamp)
     }
     
-    func edgeSwipeDidComplete(_ direction: GeckoEdgeSwipeDirections) {
-        onHistorySwipeDidComplete?(direction)
+    func edgeSwipeDidEnd(_ timestamp: TimeInterval) {
+        navigationGestureController?.endTrackpadGesture(at: timestamp)
     }
     
-    func edgeSwipeDidEnd() {
-        onHistorySwipeDidEnd?()
+    func edgeSwipeDidCancel() {
+        navigationGestureController?.cancelTrackpadGesture()
     }
 }
 
