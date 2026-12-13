@@ -18,6 +18,7 @@ on:
   push:
     branches:
       - zh-hans/upstream-main
+      - feat/120hz-remote-context
 
 permissions:
   contents: read
