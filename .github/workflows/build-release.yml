@@ -49,6 +49,7 @@ jobs:
   release:
     name: Prepare draft release
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

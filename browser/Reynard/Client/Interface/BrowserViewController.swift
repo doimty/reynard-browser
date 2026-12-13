@@ -796,7 +796,7 @@ final class BrowserViewController: UIViewController {
             mode: browserLayout.chromeMode,
             presentation: isShowingFullscreenMedia
             ? .fullscreenMedia
-            : (tabOverview.isPresented ? .tabOverview : .browsing),
+            : (tabOverview.coversBrowserChrome ? .tabOverview : .browsing),
             search: searchState,
             topInset: browserTopInset(),
             interfaceIdiom: browserLayout.interfaceIdiom,
@@ -874,6 +874,12 @@ final class BrowserViewController: UIViewController {
             self,
             selector: #selector(selectionSystemUIDidDismiss(_:)),
             name: .selectionSystemUIDidDismiss,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(engineViewDidShow(_:)),
+            name: .engineViewDidShow,
             object: nil
         )
         NotificationCenter.default.addObserver(
@@ -1033,6 +1039,19 @@ final class BrowserViewController: UIViewController {
               let session = tabManager.selectedTab?.session,
               let engineView = session.engineView,
               source.isDescendant(of: engineView) else {
+            return
+        }
+        
+        requestContentKeyboardFocus(for: session)
+    }
+    
+    @objc private func engineViewDidShow(_ notification: Notification) {
+        guard let source = notification.object as? UIView,
+              let session = tabManager.selectedTab?.session,
+              let engineView = session.engineView,
+              source.isDescendant(of: engineView),
+              !tabOverview.isPresented,
+              !tabOverview.isTransitionRunning else {
             return
         }
         
