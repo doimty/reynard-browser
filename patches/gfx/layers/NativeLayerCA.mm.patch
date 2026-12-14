@@ -1,8 +1,8 @@
 diff --git a/gfx/layers/NativeLayerCA.mm b/gfx/layers/NativeLayerCA.mm
-index 5833152d1932..ac6baf167c5b 100644
+index 5833152..bdd4b13 100644
 --- a/gfx/layers/NativeLayerCA.mm
 +++ b/gfx/layers/NativeLayerCA.mm
-@@ -10,9 +10,14 @@
+@@ -10,9 +10,18 @@
  #  import <OpenGL/gl.h>
  #endif
  #import <AVFoundation/AVFoundation.h>
@@ -14,10 +14,14 @@ index 5833152d1932..ac6baf167c5b 100644
  
  #include <algorithm>
 +#include <atomic>
++#ifdef MOZ_WIDGET_UIKIT
++#  include <os/log.h>
++#  include <mach/mach_time.h>
++#endif
  #include <fstream>
  #include <utility>
  
-@@ -38,6 +43,105 @@
+@@ -38,6 +47,176 @@
  - (void)setContentsOpaque:(BOOL)opaque;
  @end
  
@@ -35,6 +39,76 @@ index 5833152d1932..ac6baf167c5b 100644
 +@interface CALayerHost : CALayer
 +@property(nonatomic) uint32_t contextId;
 +@end
++
++@interface CADisplay : NSObject
+++ (instancetype)mainDisplay;
++@property(nonatomic, readonly) unsigned int displayId;
++@end
++
++// Reynard 120Hz diagnostics: one os_log line every ~2 s with the measured
++// rate. Read with `oslog`/Console, subsystem "com.reynard.r120".
++static os_log_t R120Log() {
++  static os_log_t log = os_log_create("com.reynard.r120", "fps");
++  return log;
++}
++
++struct R120RateCounter {
++  // Each counter is ticked from a single thread.
++  uint64_t mStart = 0;
++  uint64_t mLast = 0;
++  uint32_t mCount = 0;
++  void Tick(const char* aWhat) {
++    static mach_timebase_info_data_t tb = [] {
++      mach_timebase_info_data_t t;
++      mach_timebase_info(&t);
++      return t;
++    }();
++    uint64_t now = mach_absolute_time();
++    auto toSecs = [](uint64_t aTicks) {
++      return double(aTicks) * tb.numer / tb.denom / 1e9;
++    };
++    // A gap over 250 ms means idle: start a new window so idle time does
++    // not drag the measured rate down.
++    if (!mStart || toSecs(now - mLast) > 0.25) {
++      mStart = mLast = now;
++      mCount = 0;
++      return;
++    }
++    mLast = now;
++    ++mCount;
++    double secs = toSecs(now - mStart);
++    if (secs >= 2.0) {
++      os_log(R120Log(), "r120 %{public}s %.1f fps", aWhat, mCount / secs);
++      mStart = now;
++      mCount = 0;
++    }
++  }
++};
++  std::atomic<uint32_t> mCount{0};
++  void Tick(const char* aWhat) {
++    static mach_timebase_info_data_t tb = [] {
++      mach_timebase_info_data_t t;
++      mach_timebase_info(&t);
++      return t;
++    }();
++    uint64_t now = mach_absolute_time();
++    uint64_t start = mStart.load();
++    if (!start) {
++      mStart.store(now);
++      mCount.store(0);
++      return;
++    }
++    uint32_t count = ++mCount;
++    double secs = double(now - start) * tb.numer / tb.denom / 1e9;
++    if (secs >= 2.0) {
++      os_log(R120Log(), "r120 %{public}s %.1f fps", aWhat, count / secs);
++      mStart.store(now);
++      mCount.store(0);
++    } else if (secs > 0.5 && count == 0) {
++      mStart.store(now);
++    }
++  }
++};
 +
 +// Reynard 120Hz (ReynardPlus port): GPU-process 120Hz keep-alive state.
 +// File scope (not inside namespace mozilla::layers): Objective-C
@@ -71,7 +145,8 @@ index 5833152d1932..ac6baf167c5b 100644
 +@implementation Reynard120KeepAliveTarget
 +
 +- (void)tick:(CADisplayLink*)aDisplayLink {
-+  // Intentionally empty.
++  static R120RateCounter counter;
++  counter.Tick("helper-keepalive");
 +}
 +
 +- (void)runKeepAliveThread:(CADisplayLink*)aDisplayLink {
@@ -123,7 +198,7 @@ index 5833152d1932..ac6baf167c5b 100644
  namespace mozilla {
  namespace layers {
  
-@@ -150,6 +254,217 @@ NativeLayerRootCA::CreateForCALayer(CALayer* aLayer) {
+@@ -150,6 +329,238 @@ NativeLayerRootCA::CreateForCALayer(CALayer* aLayer) {
    return layerRoot.forget();
  }
  
@@ -251,9 +326,30 @@ index 5833152d1932..ac6baf167c5b 100644
 +NativeLayerRootCA::CreateForRemoteContext(float aBackingScale,
 +                                          uint32_t& aContextId) {
 +  AutoCATransaction transaction;
++  // Reynard 120Hz: upstream bound this context to display id 10000 (a
++  // WebKit trick that keeps an unparented context off screen). On ProMotion
++  // the render server weighs a context's frame-rate requests (the 120Hz
++  // transaction tags and keep-alive below) against the display the context
++  // is on, so on display 10000 they likely never reach the main screen.
++  // Bind it to the main display instead. The context is still only visible
++  // through the main app's CALayerHost. `defaults write <helper bundle id>
++  // R120KeepHiddenDisplayId -bool YES` restores upstream's behaviour.
++  NSNumber* displayId = @10000;
++  if (![[NSUserDefaults standardUserDefaults]
++          boolForKey:@"R120KeepHiddenDisplayId"]) {
++    Class displayClass = NSClassFromString(@"CADisplay");
++    if ([displayClass respondsToSelector:@selector(mainDisplay)]) {
++      CADisplay* mainDisplay = [displayClass mainDisplay];
++      if ([mainDisplay respondsToSelector:@selector(displayId)]) {
++        displayId = @(mainDisplay.displayId);
++      }
++    }
++  }
++  os_log(R120Log(), "r120 remote context display id %{public}@",
++         displayId);
 +  CAContext* context = [CAContext remoteContextWithOptions:@{
 +    kCAContextIgnoresHitTest : @YES,
-+    kCAContextDisplayId : @10000,
++    kCAContextDisplayId : displayId,
 +  }];
 +  aContextId = context.contextId;
 +  MOZ_RELEASE_ASSERT(aContextId, "Could not create a hosted layer context");
@@ -341,7 +437,7 @@ index 5833152d1932..ac6baf167c5b 100644
  NativeLayerRootCA::NativeLayerRootCA(CALayer* aLayer)
      : mMutex("NativeLayerRootCA"), mOnscreenRootCALayer([aLayer retain]) {}
  
-@@ -166,6 +481,10 @@ NativeLayerRootCA::~NativeLayerRootCA() {
+@@ -166,6 +577,10 @@ NativeLayerRootCA::~NativeLayerRootCA() {
  
    [mOnscreenRootCALayer release];
    [mOffscreenRootCALayer release];
@@ -352,7 +448,7 @@ index 5833152d1932..ac6baf167c5b 100644
  }
  
  already_AddRefed<NativeLayer> NativeLayerRootCA::CreateLayer(
-@@ -249,6 +568,15 @@ void NativeLayerRootCA::SetLayers(
+@@ -249,6 +664,15 @@ void NativeLayerRootCA::SetLayers(
    }
  }
  
@@ -368,7 +464,7 @@ index 5833152d1932..ac6baf167c5b 100644
  void NativeLayerRootCA::SetBackingScale(float aBackingScale) {
    MutexAutoLock lock(mMutex);
  
-@@ -280,18 +608,52 @@ bool NativeLayerRootCA::AreOffMainThreadCommitsSuspended() {
+@@ -280,18 +704,54 @@ bool NativeLayerRootCA::AreOffMainThreadCommitsSuspended() {
  }
  
  bool NativeLayerRootCA::CommitToScreen() {
@@ -401,6 +497,8 @@ index 5833152d1932..ac6baf167c5b 100644
 +#ifdef MOZ_WIDGET_UIKIT
 +  transaction.emplace();
 +  if (mHostedContext) {
++    static R120RateCounter commitCounter;
++    commitCounter.Tick("helper-commit");
 +    // Reynard 120Hz: tag this onscreen commit's transaction so the GPU
 +    // process renders at 120Hz. mHostedContext is only set in the GPU
 +    // process (CreateForRemoteContext); the main app takes the CALayerHost
@@ -421,7 +519,7 @@ index 5833152d1932..ac6baf167c5b 100644
    mCommitPending = false;
  
    if (StaticPrefs::gfx_webrender_debug_dump_native_layer_tree_to_file()) {
-@@ -325,6 +687,24 @@ bool NativeLayerRootCA::CommitToScreen() {
+@@ -325,6 +785,24 @@ bool NativeLayerRootCA::CommitToScreen() {
      EmitTelemetryForVideoLowPower(videoLowPower);
    }
  
@@ -446,7 +544,7 @@ index 5833152d1932..ac6baf167c5b 100644
    return true;
  }
  
-@@ -365,6 +745,23 @@ void NativeLayerRootCA::CommitOffscreen(CALayer* aRootCALayer) {
+@@ -365,6 +843,23 @@ void NativeLayerRootCA::CommitOffscreen(CALayer* aRootCALayer) {
    mMutatedOffscreenLayerStructure = false;
  }
  
@@ -470,7 +568,7 @@ index 5833152d1932..ac6baf167c5b 100644
  void NativeLayerRootCA::SetMutatedLayerStructure() {
    mMutatedOnscreenLayerStructure = true;
    mMutatedOffscreenLayerStructure = true;
-@@ -419,6 +816,14 @@ void NativeLayerRootCA::CommitRepresentation(
+@@ -419,6 +914,14 @@ void NativeLayerRootCA::CommitRepresentation(
    // the sublayers array - layers which are completely clipped out will return
    // null from UndelyingCALayer.
    AutoCATransaction transaction;
@@ -485,7 +583,7 @@ index 5833152d1932..ac6baf167c5b 100644
    NSMutableArray<CALayer*>* sublayers =
        [NSMutableArray arrayWithCapacity:aSublayers.Length()];
    bool mustRebuild = updateRequired == UpdateType::All;
-@@ -430,9 +835,40 @@ void NativeLayerRootCA::CommitRepresentation(
+@@ -430,9 +933,40 @@ void NativeLayerRootCA::CommitRepresentation(
      }
    }
  
@@ -526,7 +624,7 @@ index 5833152d1932..ac6baf167c5b 100644
  }
  
  SnapshotterCADelegate::~SnapshotterCADelegate() = default;
-@@ -1533,6 +1969,14 @@ bool NativeLayerCA::ApplyChanges(WhichRepresentation aRepresentation,
+@@ -1533,6 +2067,14 @@ bool NativeLayerCA::ApplyChanges(WhichRepresentation aRepresentation,
    return updateSucceeded;
  }
  
@@ -541,7 +639,7 @@ index 5833152d1932..ac6baf167c5b 100644
  CALayer* NativeLayerCA::UnderlyingCALayer(WhichRepresentation aRepresentation) {
    MutexAutoLock lock(mMutex);
    return GetRepresentation(aRepresentation).UnderlyingCALayer();
-@@ -1545,7 +1989,8 @@ bool NativeLayerCARepresentation::EnqueueSurface(IOSurfaceRef aSurfaceRef,
+@@ -1545,7 +2087,8 @@ bool NativeLayerCARepresentation::EnqueueSurface(IOSurfaceRef aSurfaceRef,
    AVSampleBufferDisplayLayer* videoLayer =
        (AVSampleBufferDisplayLayer*)mContentCALayer;
  
@@ -551,7 +649,7 @@ index 5833152d1932..ac6baf167c5b 100644
      if (videoLayer.requiresFlushToResumeDecoding) {
        [videoLayer flush];
      }
-@@ -1651,6 +2096,11 @@ bool NativeLayerCARepresentation::EnqueueSurface(IOSurfaceRef aSurfaceRef,
+@@ -1651,6 +2194,11 @@ bool NativeLayerCARepresentation::EnqueueSurface(IOSurfaceRef aSurfaceRef,
    if (osValue != noErr) {
      MOZ_ASSERT(sampleBuffer == nullptr,
                 "Failed call shouldn't allocate memory.");
