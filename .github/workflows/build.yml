@@ -19,6 +19,7 @@ on:
     branches:
       - zh-hans/upstream-main
       - feat/120hz-remote-context
+      - perf/backdrop-blur-direct
 
 permissions:
   contents: read
