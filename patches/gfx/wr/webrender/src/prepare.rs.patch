@@ -1,0 +1,257 @@
+diff --git a/gfx/wr/webrender/src/prepare.rs b/gfx/wr/webrender/src/prepare.rs
+index 910a8c10..ea1a44f5 100644
+--- a/gfx/wr/webrender/src/prepare.rs
++++ b/gfx/wr/webrender/src/prepare.rs
+@@ -58,15 +58,15 @@ use crate::pattern::image::ImagePattern;
+ use crate::pattern::yuv::YuvPattern;
+ use crate::pattern::backdrop::BackdropPattern;
+ 
+-use crate::picture::prepare_picture_primitive;
++use crate::picture::{prepare_picture_primitive, PictureFlags, PictureScratch};
++use crate::picture_composite_mode::PictureCompositeMode;
+ use crate::surface::calculate_screen_uv;
+ use crate::space::SpaceMapper;
+ use crate::spatial_tree::SpatialNodeIndex;
+ use crate::frame_builder::{FrameBuildingContext, FrameBuildingState, PictureContext, PictureState};
+ use crate::gpu_types::UvRectKind;
+ 
+-use crate::internal_types::{FastHashMap, PlaneSplitAnchor};
+-use crate::picture::PictureScratch;
++use crate::internal_types::{FastHashMap, Filter, PlaneSplitAnchor};
+ use crate::surface::{SubpixelMode, SurfaceIndex};
+ use crate::tile_cache::{SliceId, TileCacheInstance};
+ use crate::prim_store::*;
+@@ -82,6 +82,55 @@ use crate::visibility::{DrawState, KindScratchHandle, PrimitiveDrawIndex};
+ 
+ 
+ const MAX_MASK_SIZE: i32 = 4096;
++const BACKDROP_SKIP_INTERMEDIATE_FOR_BLUR: bool = true;
++
++fn direct_backdrop_blur_coverage(
++    pic_index: PictureIndex,
++    draw_index: PrimitiveDrawIndex,
++    store: &PrimitiveStore,
++    scratch: &PrimitiveScratchBuffer,
++    frame_context: &FrameBuildingContext,
++) -> Option<PictureRect> {
++    let pic = &store.pictures[pic_index.0 as usize];
++    if !BACKDROP_SKIP_INTERMEDIATE_FOR_BLUR ||
++        !pic.flags.contains(PictureFlags::BACKDROP_BLUR) ||
++        !matches!(pic.raster_config.as_ref()?.composite_mode, PictureCompositeMode::IntermediateSurface) ||
++        scratch.frame.draw(draw_index).clip_chain.needs_mask
++    {
++        return None;
++    }
++
++    let [cluster] = pic.prim_list.clusters.as_slice() else { return None };
++    let [blur_index] = pic.prim_list.child_pictures.as_slice() else { return None };
++    if cluster.prim_range.len() != 1 ||
++        frame_context.debug_override.highlight(cluster.prim_range.start).is_some() ||
++        scratch.frame.backdrop_captures.for_chain(pic_index)?.capture_pic_index != *blur_index
++    {
++        return None;
++    }
++
++    let blur = &store.pictures[blur_index.0 as usize];
++    if !matches!(
++        blur.raster_config.as_ref()?.composite_mode,
++        PictureCompositeMode::Filter(Filter::Blur { .. })
++    ) {
++        return None;
++    }
++
++    let draws = scratch.frame.picture_draw_range(pic_index);
++    if draws.len() != 1 {
++        return None;
++    }
++    let blur_draw = scratch.frame.picture_draw(draws.into_iter().next()?);
++    let draw = scratch.frame.draw(blur_draw);
++    if draw.prim_instance_index.0 as usize != cluster.prim_range.start ||
++        !matches!(draw.state, DrawState::Visible { .. }) || draw.clip_chain.needs_mask
++    {
++        return None;
++    }
++
++    Some(draw.clip_chain.pic_coverage_rect)
++}
+ 
+ /// The entry point of the prepare pass.
+ pub fn prepare_picture(
+@@ -96,6 +145,26 @@ pub fn prepare_picture(
+     scratch: &mut PrimitiveScratchBuffer,
+     tile_caches: &mut FastHashMap<SliceId, Box<TileCacheInstance>>,
+     prim_instances: &mut Vec<PrimitiveInstance>,
++) -> Option<storage::Index<PictureScratch>> {
++    prepare_picture_inner(
++        pic_index, store, surface_index, subpixel_mode, frame_context, frame_state,
++        data_stores, dl_stores, scratch, tile_caches, prim_instances, None,
++    )
++}
++
++fn prepare_picture_inner(
++    pic_index: PictureIndex,
++    store: &mut PrimitiveStore,
++    surface_index: Option<SurfaceIndex>,
++    subpixel_mode: SubpixelMode,
++    frame_context: &FrameBuildingContext,
++    frame_state: &mut FrameBuildingState,
++    data_stores: &DataStores,
++    dl_stores: &DlStores,
++    scratch: &mut PrimitiveScratchBuffer,
++    tile_caches: &mut FastHashMap<SliceId, Box<TileCacheInstance>>,
++    prim_instances: &mut Vec<PrimitiveInstance>,
++    parent_draw: Option<PrimitiveDrawIndex>,
+ ) -> Option<storage::Index<PictureScratch>> {
+     // Only successfully-prepared pictures are cached here, so a cache hit is
+     // always a valid scratch handle. Pictures that yielded no scratch are not
+@@ -106,9 +175,13 @@ pub fn prepare_picture(
+         return Some(handle);
+     }
+ 
++    let blur_coverage = parent_draw.and_then(|draw_index| {
++        direct_backdrop_blur_coverage(pic_index, draw_index, store, scratch, frame_context)
++    });
+     let pic = &mut store.pictures[pic_index.0 as usize];
+     let Some((pic_context, mut pic_state, scratch_handle)) = pic.take_context(
+         pic_index,
++        blur_coverage,
+         surface_index,
+         subpixel_mode,
+         frame_state,
+@@ -123,6 +196,8 @@ pub fn prepare_picture(
+     frame_state.picture_scratch_handles[pic_index.0 as usize] = Some(scratch_handle);
+     frame_state.num_pictures += 1;
+ 
++    let skip_intermediate = blur_coverage.is_some() &&
++        scratch.frame.pictures[scratch_handle].primary_render_task_id.is_none();
+     prepare_primitives(
+         store,
+         &pic_context,
+@@ -134,6 +209,7 @@ pub fn prepare_picture(
+         scratch,
+         tile_caches,
+         prim_instances,
++        skip_intermediate,
+     );
+ 
+     store.pictures[pic_context.pic_index.0 as usize].restore_context(
+@@ -157,6 +233,7 @@ fn prepare_primitives(
+     scratch: &mut PrimitiveScratchBuffer,
+     tile_caches: &mut FastHashMap<SliceId, Box<TileCacheInstance>>,
+     prim_instances: &mut Vec<PrimitiveInstance>,
++    skip_intermediate: bool,
+ ) {
+     tracy_rs::profile_scope!("prepare_primitives");
+     let mut cmd_buffer_targets = Vec::new();
+@@ -182,10 +259,11 @@ fn prepare_primitives(
+             device_pixel_scale,
+         );
+ 
++        // An elided intermediate has no command buffer, but its blur still needs preparing.
+         if frame_state.surface_builder.get_cmd_buffer_targets_for_prim(
+             draw,
+             &mut cmd_buffer_targets,
+-        ) {
++        ) || skip_intermediate {
+             let plane_split_anchor = PlaneSplitAnchor::new(
+                 spatial_node_index,
+                 draw_index,
+@@ -209,6 +287,7 @@ fn prepare_primitives(
+                 tile_caches,
+                 prim_instances,
+                 &cmd_buffer_targets,
++                skip_intermediate,
+             );
+ 
+             frame_state.num_visible_primitives += 1;
+@@ -261,6 +340,7 @@ fn prepare_prim_for_render(
+     tile_caches: &mut FastHashMap<SliceId, Box<TileCacheInstance>>,
+     prim_instances: &mut Vec<PrimitiveInstance>,
+     targets: &[CommandBufferIndex],
++    skip_composite: bool,
+ ) {
+     tracy_rs::profile_scope!("prepare_prim_for_render");
+ 
+@@ -333,7 +413,7 @@ fn prepare_prim_for_render(
+     // picture target, if being composited.
+     let mut is_passthrough = false;
+     if let PrimitiveKind::Picture { pic_index, .. } = prim_instances[prim_instance_index].kind {
+-        let Some(scratch_handle) = prepare_picture(
++        let Some(scratch_handle) = prepare_picture_inner(
+             pic_index,
+             store,
+             Some(pic_context.surface_index),
+@@ -345,6 +425,7 @@ fn prepare_prim_for_render(
+             scratch,
+             tile_caches,
+             prim_instances,
++            Some(draw_index),
+         ) else {
+             return;
+         };
+@@ -352,6 +433,10 @@ fn prepare_prim_for_render(
+         scratch.frame.draw_mut(draw_index).kind_scratch =
+             KindScratchHandle::Picture(scratch_handle);
+ 
++        if skip_composite {
++            return;
++        }
++
+         is_passthrough = store
+             .pictures[pic_index.0 as usize]
+             .composite_mode
+@@ -1100,30 +1185,35 @@ fn prepare_prim_for_render(
+             }
+         }
+         PrimitiveKind::BackdropRender { pic_index, data_handle, .. } => {
+-            // The filter chain's output is its outermost picture's task, if
+-            // its capture was drawn.
++            // Only sample a chain whose capture was drawn.
+             let is_drawn = scratch.frame.backdrop_captures.for_chain(*pic_index)
+                 .is_some_and(|capture| {
+                     frame_state.picture_scratch_handles[capture.capture_pic_index.0 as usize].is_some()
+                 });
+-            let chain_output_id = frame_state.picture_scratch_handles[pic_index.0 as usize]
++            let chain_tasks = frame_state.picture_scratch_handles[pic_index.0 as usize]
+                 .filter(|_| is_drawn)
+-                .and_then(|handle| scratch.frame.pictures[handle].primary_render_task_id);
++                .and_then(|handle| {
++                    let output = &scratch.frame.pictures[handle];
++                    let sample_id = output.primary_render_task_id?;
++                    Some((sample_id, output.secondary_render_task_id.unwrap_or(sample_id)))
++                });
+ 
+-            match chain_output_id {
+-                Some(chain_output_id) => {
++            match chain_tasks {
++                Some((sample_id, mapping_id)) => {
+                     frame_state.surface_builder.add_child_render_task(
+-                        chain_output_id,
++                        sample_id,
+                         frame_state.rg_builder,
+                     );
+ 
+                     // Compute the four homogeneous screen-space uv corners that map
+                     // the primitive rect into the captured backdrop. This mirrors the
+                     // legacy brush path in batch.rs.
+-                    let pic_task = frame_state.rg_builder.get_task(chain_output_id);
+-                    let uv_rect_kind = pic_task.uv_rect_kind();
++                    // Blur preserves the normalized UVs of its padded input. The input
++                    // size is in raster pixels even when the sampled texture is smaller.
++                    let pic_task = frame_state.rg_builder.get_task(mapping_id);
++                    let uv_rect_kind = frame_state.rg_builder.get_task(sample_id).uv_rect_kind();
+                     let RenderTaskKind::Picture(info) = &pic_task.kind else {
+-                        unreachable!("bug: backdrop-filter chain output is not a picture");
++                        unreachable!("bug: backdrop-filter mapping task is not a picture");
+                     };
+                     // The shader maps the bilinearly-interpolated screen uv into the
+                     // backdrop's texture-cache rect (the segment uv rect), which is
+@@ -1194,7 +1284,7 @@ fn prepare_prim_for_render(
+                     let transformed_aa_edges = prim_data.common.transformed_aa_edges;
+ 
+                     let pattern = BackdropPattern {
+-                        src_task_id: chain_output_id,
++                        src_task_id: sample_id,
+                         uvs,
+                     };
+ 

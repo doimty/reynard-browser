@@ -1,0 +1,73 @@
+diff --git a/gfx/wr/webrender/src/picture.rs b/gfx/wr/webrender/src/picture.rs
+index a720107a..b2dcadf0 100644
+--- a/gfx/wr/webrender/src/picture.rs
++++ b/gfx/wr/webrender/src/picture.rs
+@@ -524,6 +524,8 @@ bitflags! {
+         /// output is drawn by the chain's `BackdropRender` rather than into its
+         /// parent.
+         const IS_BACKDROP_CHAIN = 1 << 0;
++        /// The original backdrop filter list contained just one blur.
++        const BACKDROP_BLUR = 1 << 1;
+     }
+ }
+ 
+@@ -543,6 +545,7 @@ pub struct PictureScratch {
+     /// blur pass.
+     /// This is also used by SVGFEBlend, SVGFEComposite and
+     /// SVGFEDisplacementMap filters.
++    /// For a directly sampled backdrop blur, holds its input picture for UV mapping.
+     pub secondary_render_task_id: Option<RenderTaskId>,
+     /// Optional cache handles for storing extra data in the
+     /// GPU cache, depending on the type of picture.
+@@ -683,6 +686,7 @@ impl PictureInstance {
+     pub fn take_context(
+         &mut self,
+         pic_index: PictureIndex,
++        blur_coverage: Option<PictureRect>,
+         parent_surface_index: Option<SurfaceIndex>,
+         parent_subpixel_mode: SubpixelMode,
+         frame_state: &mut FrameBuildingState,
+@@ -736,7 +740,7 @@ impl PictureInstance {
+                     tile_caches,
+                 );
+             }
+-            Some(ref mut raster_config) => {
++            Some(ref mut raster_config) => 'surface: {
+                 let force_scissor_rect = frame_state
+                     .surfaces[raster_config.surface_index.0]
+                     .force_scissor_rect;
+@@ -762,6 +766,18 @@ impl PictureInstance {
+                     if !scratch.frame.required_backdrop_chains.contains(&pic_index) {
+                         return None;
+                     }
++
++                    if blur_coverage.is_some_and(|rect| surface_rects.clipped_local.intersects(&rect)) {
++                        // Keep the clipping rect and surface stack for the blur's capture.
++                        frame_state.surface_builder.push_surface(
++                            surface_index,
++                            surface_rects.clipped_notsnapped,
++                            None,
++                            frame_state.surfaces,
++                            frame_state.rg_builder,
++                        );
++                        break 'surface;
++                    }
+                 }
+ 
+                 let (surface_descriptor, render_tasks) = prepare_composite_mode(
+@@ -785,6 +801,15 @@ impl PictureInstance {
+                 // extend past the content area.
+                 if let Some(index) = scratch.frame.backdrop_captures.index_for_picture(pic_index) {
+                     let task_id = surface_descriptor.content_task_id();
++                    let chain = scratch.frame.backdrop_captures[index].chain_pic_index;
++                    if let Some(handle) = frame_state.picture_scratch_handles[chain.0 as usize] {
++                        let output = &mut scratch.frame.pictures[handle];
++                        if output.primary_render_task_id.is_none() {
++                            output.primary_render_task_id = picture_scratch.primary_render_task_id;
++                            output.secondary_render_task_id = Some(task_id);
++                        }
++                    }
++
+                     // The primitives behind the element were drawn into the
+                     // capture while it was open on the backdrop root's surface,
+                     // before this picture. The task draws from its command buffer

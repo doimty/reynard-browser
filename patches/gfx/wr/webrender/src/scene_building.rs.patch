@@ -1,5 +1,5 @@
 diff --git a/gfx/wr/webrender/src/scene_building.rs b/gfx/wr/webrender/src/scene_building.rs
-index 2d310da76a63..9cb0c8ea0313 100644
+index 2d310da7..3203a92c 100644
 --- a/gfx/wr/webrender/src/scene_building.rs
 +++ b/gfx/wr/webrender/src/scene_building.rs
 @@ -1413,17 +1413,29 @@ impl<'a> SceneBuilder<'a> {
@@ -43,3 +43,22 @@ index 2d310da76a63..9cb0c8ea0313 100644
                  };
  
                  let clip_node_id = self.get_clip_node(info.clip_chain_id);
+@@ -2668,6 +2680,8 @@ impl<'a> SceneBuilder<'a> {
+             true,
+         );
+ 
++        let single_blur = matches!(filters.as_slice(), [Filter::Blur { .. }]);
++
+         // Wrap the backdrop primitive picture with the filters that were specified. This
+         // produces a picture chain with 1+ pictures with the filter composite modes set.
+         source = self.wrap_prim_with_filters(
+@@ -2707,6 +2721,9 @@ impl<'a> SceneBuilder<'a> {
+                 PrimitiveKind::Picture { pic_index, .. } => pic_index,
+                 _ => panic!("bug: not a picture"),
+             };
++            if single_blur {
++                self.prim_store.pictures[output_pic_index.0 as usize].flags |= PictureFlags::BACKDROP_BLUR;
++            }
+             self.backdrop_chains.push(BackdropChain {
+                 output_pic_index,
+                 capture_instance_index,
