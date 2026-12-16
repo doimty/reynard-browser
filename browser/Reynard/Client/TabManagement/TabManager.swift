@@ -85,18 +85,17 @@ protocol TabListSource: AnyObject {
 
 protocol TabManagerDelegate: AnyObject {
     func tabManagerDidChangeTabs(_ tabManager: TabManager)
+    func tabManagerDidLoadRestoredFavicons(_ tabManager: TabManager)
     func tabManagerDidTerminateSelectedTab(_ tabManager: TabManager)
     func tabManager(_ tabManager: TabManager, didSelect tab: Tab, previous previousTab: Tab?)
     func tabManager(_ tabManager: TabManager, didReplaceSelectedSession previousSession: GeckoSession, with replacementSession: GeckoSession)
     func tabManager(_ tabManager: TabManager, didUpdate tab: Tab, reason: TabManagerUpdateReason)
-    func tabManager(_ tabManager: TabManager, didFinishLoading session: GeckoSession)
     func tabManager(_ tabManager: TabManager, animateReturnTo tab: Tab, completion: @escaping () -> Void)
     func tabManager(_ tabManager: TabManager, animateNewTabSelectionTo tab: Tab, completion: @escaping () -> Void)
 }
 
 extension TabManagerDelegate {
     func tabManagerDidTerminateSelectedTab(_ tabManager: TabManager) {}
-    func tabManager(_ tabManager: TabManager, didFinishLoading session: GeckoSession) {}
     func tabManager(_ tabManager: TabManager, didReplaceSelectedSession previousSession: GeckoSession, with replacementSession: GeckoSession) {}
     func tabManager(_ tabManager: TabManager, animateNewTabSelectionTo tab: Tab, completion: @escaping () -> Void) {
         completion()
@@ -353,10 +352,6 @@ final class TabManager: NSObject {
         }
     }
     
-    func notifyFinishedLoading(_ session: GeckoSession) {
-        delegate?.tabManager(self, didFinishLoading: session)
-    }
-    
     // MARK: - Startup
     
     func createInitialTab(_ startup: TabStartup) {
@@ -425,6 +420,7 @@ final class TabManager: NSObject {
         
         let selectedTabList = tabList(for: selectedTabMode)
         let selectedTab = selectedTabList.tabs[max(selectedTabList.selectedIndex, 0)]
+        selectedTab.favicon = faviconStore.cachedFavicon(for: selectedTab.url)
         
         if Prefs.HomepageSettings.openingScreen == .lastTab,
            sessionManager.isForeground {
@@ -433,6 +429,7 @@ final class TabManager: NSObject {
         }
         
         (regularTabs + privateTabs).forEach(loadRestoredThumbnail)
+        loadRestoredFavicons(of: regularTabs + privateTabs)
         
         delegate?.tabManagerDidChangeTabs(self)
         
@@ -459,6 +456,35 @@ final class TabManager: NSObject {
         }
     }
     
+    private func loadRestoredFavicons(of tabs: [Tab]) {
+        let group = DispatchGroup()
+        for tab in tabs where tab.favicon == nil {
+            let url = tab.url
+            group.enter()
+            faviconStore.loadCachedFavicon(for: url) { [weak tab] favicon in
+                defer {
+                    group.leave()
+                }
+
+                guard let tab,
+                      tab.favicon == nil,
+                      tab.url == url else {
+                    return
+                }
+
+                tab.favicon = favicon
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self else {
+                return
+            }
+
+            self.delegate?.tabManagerDidLoadRestoredFavicons(self)
+        }
+    }
+
     private func makeRestoredTab(from snapshot: TabManagementStore.TabSnapshot, isPrivate: Bool) -> Tab {
         let sessionHandler = makeSessionHandler()
         let tab = Tab(
@@ -475,7 +501,6 @@ final class TabManager: NSObject {
             title: snapshot.title,
             url: snapshot.url,
             createdAt: snapshot.createdAt,
-            favicon: faviconStore.cachedFavicon(for: snapshot.url),
             isMuted: snapshot.isMuted,
             isPrivate: isPrivate
         )
@@ -1174,7 +1199,7 @@ final class TabManager: NSObject {
     }
     
     @discardableResult
-    func openExternalURL(_ url: URL) -> Tab? {
+    func openExternalInput(_ input: String) -> Tab? {
         let selectedURL = selectedTab?.url?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let isSelectedTabBlank = selectedURL.isEmpty || selectedURL.hasPrefix("about:blank")
         
@@ -1186,7 +1211,7 @@ final class TabManager: NSObject {
             tab = createTab(selecting: true)
         }
         
-        browse(to: url.absoluteString, in: tab)
+        browse(to: input, in: tab)
         return tab
     }
     

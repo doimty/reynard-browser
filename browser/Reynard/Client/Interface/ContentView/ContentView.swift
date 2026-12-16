@@ -74,6 +74,7 @@ final class ContentView: UIView {
     private var compositionPausedSession: GeckoSession?
     private var webContentSize: CGSize?
     
+    private let transitionClipView = TransitionClipView()
     private let webContentView = WebContentView()
     private let overlayContentView = OverlayContentView()
     private lazy var navigationGestureController = NavigationGestureController(
@@ -132,14 +133,18 @@ final class ContentView: UIView {
     
     private func configureAppearance() {
         translatesAutoresizingMaskIntoConstraints = false
-        backgroundColor = .systemBackground
+        transitionClipView.backgroundColor = .systemBackground
+        transitionClipView.layer.cornerCurve = .continuous
     }
     
     private func configureHierarchy() {
         webContentView.translatesAutoresizingMaskIntoConstraints = false
         overlayContentView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(webContentView)
-        addSubview(overlayContentView)
+        transitionClipView.frame = bounds
+        transitionClipView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(transitionClipView)
+        transitionClipView.addSubview(webContentView)
+        transitionClipView.addSubview(overlayContentView)
     }
     
     private func configureConstraints() {
@@ -241,7 +246,7 @@ final class ContentView: UIView {
         webContentBottomConstraint = bottomConstraint
         webContentView.extendPageBackground(from: topAnchor, to: bottomAnchor)
         webContentView.positionErrorView(from: topAnchor, to: bottomAnchor, viewport: self)
-        webContentView.positionRefreshIndicator(below: self.topAnchor)
+        webContentView.positionRefreshControl(below: self.topAnchor)
         overlayContentView.topAnchor.constraint(equalTo: topAnchor).isActive = true
         overlayContentView.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
         overlayContentView.configureContentLayout(
@@ -272,18 +277,23 @@ final class ContentView: UIView {
         topAnchor: NSLayoutYAxisAnchor,
         bottomAnchor: NSLayoutYAxisAnchor
     ) {
-        let nextTopConstraint = self.topAnchor.constraint(equalTo: topAnchor)
-        let nextBottomConstraint = self.bottomAnchor.constraint(equalTo: bottomAnchor)
-        guard canActivateConstraints([nextTopConstraint, nextBottomConstraint]) else {
-            return
+        let usesSameAnchors = topConstraint?.secondAnchor === topAnchor
+        && bottomConstraint?.secondAnchor === bottomAnchor
+        if !usesSameAnchors {
+            let nextTopConstraint = self.topAnchor.constraint(equalTo: topAnchor)
+            let nextBottomConstraint = self.bottomAnchor.constraint(equalTo: bottomAnchor)
+            guard canActivateConstraints([nextTopConstraint, nextBottomConstraint]) else {
+                return
+            }
+
+            topConstraint?.isActive = false
+            bottomConstraint?.isActive = false
+
+            NSLayoutConstraint.activate([nextTopConstraint, nextBottomConstraint])
+            topConstraint = nextTopConstraint
+            bottomConstraint = nextBottomConstraint
         }
         
-        topConstraint?.isActive = false
-        bottomConstraint?.isActive = false
-        
-        NSLayoutConstraint.activate([nextTopConstraint, nextBottomConstraint])
-        topConstraint = nextTopConstraint
-        bottomConstraint = nextBottomConstraint
         updateLayoutOffsets()
         transform = contentTransform
         updatePullToRefreshAvailability()
@@ -502,10 +512,6 @@ final class ContentView: UIView {
         webContentView.resetScrollTracking()
     }
     
-    func didFinishLoading(session: GeckoSession) {
-        webContentView.didFinishLoading(session: session)
-    }
-    
     func isDisplaying(session: GeckoSession) -> Bool {
         webContentView.isDisplaying(session: session)
     }
@@ -613,6 +619,32 @@ final class ContentView: UIView {
         isHidden = hidden
     }
     
+    func setTransitionClip(_ clipRect: CGRect?, cornerRadius: CGFloat) {
+        let isClipping = clipRect != nil
+        let frame = clipRect ?? bounds
+        transitionClipView.layer.cornerRadius = isClipping ? cornerRadius : 0
+        guard transitionClipView.frame != frame || transitionClipView.clipsToBounds != isClipping else {
+            return
+        }
+
+        transitionClipView.frame = frame
+        transitionClipView.clipsToBounds = isClipping
+        transitionClipView.setNeedsLayout()
+        transitionClipView.layoutIfNeeded()
+    }
+
+    func setTransitionInteractionEnabled(_ enabled: Bool) {
+        guard isUserInteractionEnabled != enabled else {
+            return
+        }
+
+        if !enabled {
+            endEditing(true)
+        }
+
+        isUserInteractionEnabled = enabled
+    }
+
     func frame(in view: UIView) -> CGRect {
         convert(bounds, to: view)
     }
@@ -749,5 +781,11 @@ extension ContentView: NavigationGestureControllerDelegate {
         session.resumeComposition { [weak self] in
             self?.navigationGestureController.didRepaintAfterNavigation()
         }
+    }
+}
+
+private final class TransitionClipView: UIView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        return true
     }
 }

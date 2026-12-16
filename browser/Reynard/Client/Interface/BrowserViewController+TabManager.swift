@@ -39,6 +39,15 @@ extension BrowserViewController: TabManagerDelegate {
         homepageOverlayCoordinator.updatePresentation(animated: false)
     }
     
+    func tabManagerDidLoadRestoredFavicons(_ tabManager: TabManager) {
+        tabBar.reloadTabs(animated: false)
+        if tabOverview.isPresented {
+            (tabManager.regularTabs + tabManager.privateTabs).forEach { tabOverview.refreshTab(withID: $0.id) }
+        } else {
+            tabOverview.reloadTabs()
+        }
+    }
+
     func tabManagerDidTerminateSelectedTab(_ tabManager: TabManager) {
         guard let tab = tabManager.selectedTab else {
             return
@@ -46,10 +55,6 @@ extension BrowserViewController: TabManagerDelegate {
         
         toolbarController.reset()
         contentView.updateLoadError(for: tab)
-    }
-    
-    func tabManager(_ tabManager: TabManager, didFinishLoading session: GeckoSession) {
-        contentView.didFinishLoading(session: session)
     }
     
     func tabManager(_ tabManager: TabManager, didSelect tab: Tab, previous previousTab: Tab?) {
