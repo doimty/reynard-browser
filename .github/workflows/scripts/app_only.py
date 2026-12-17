@@ -315,7 +315,8 @@ def verify_packages(args):
             require(info.get("CADisableMinimumFrameDurationOnPhone") is True and helper.get("CADisableMinimumFrameDurationOnPhone") is True, "120Hz plist flags missing")
             framework = "Payload/Reynard.app/Frameworks/"
             xul = archive.read(framework + "XUL")
-            require(b"com.doimty.reynardplus.120.vsync" in xul, "120Hz Gecko marker missing")
+            require(b"R120DisableHostPulse" in xul and b"sR120CompositorVsyncActive" in xul,
+                    "120Hz host pulse/compositor markers missing")
             require(b"PageStatusBarController" in archive.read("Payload/Reynard.app/Reynard"), "Status bar prototype missing")
             strings = plistlib.loads(archive.read("Payload/Reynard.app/zh-Hans.lproj/Localizable.strings"))
             plurals = plistlib.loads(archive.read("Payload/Reynard.app/zh-Hans.lproj/Localizable.stringsdict"))
