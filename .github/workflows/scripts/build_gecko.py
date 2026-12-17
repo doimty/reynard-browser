@@ -17,19 +17,38 @@ def build_command():
         command.append("--disable-jemalloc")
     return command
 
+def group_running(build):
+    build.poll()  # Reap the group leader before checking its descendants.
+    # Darwin can return EPERM for killpg(pgid, 0) after SIGTERM even when
+    # only unreaped processes remain. Inspect the group without signalling
+    # it, and ignore zombies, which cannot write to the checkpoint.
+    processes = subprocess.check_output(["ps", "-axo", "pgid=,stat="], text=True)
+    for line in processes.splitlines():
+        pgid, state = line.split()
+        if int(pgid) == build.pid and not state.startswith("Z"):
+            return True
+    return False
+
 def stop(build):
-    os.killpg(build.pid, signal.SIGTERM)
+    try:
+        os.killpg(build.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        if group_running(build):
+            raise
+        return
 
     deadline = time.monotonic() + SHUTDOWN_GRACE
     while time.monotonic() < deadline:
-        build.poll()
-        try:
-            os.killpg(build.pid, 0)
-        except ProcessLookupError:
+        if not group_running(build):
             return
         time.sleep(1)
 
-    os.killpg(build.pid, signal.SIGKILL)
+    if not group_running(build):
+        return
+    try:
+        os.killpg(build.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
     sys.exit("Gecko build did not stop in time to save a checkpoint.")
 
 def main():
