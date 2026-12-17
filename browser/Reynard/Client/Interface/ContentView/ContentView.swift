@@ -88,6 +88,7 @@ final class ContentView: UIView {
     var onNavigationGestureEnded: (() -> Void)?
     var onVerticalScroll: ((CGFloat, CGFloat) -> Void)?
     var onAppearanceChanged: (() -> Void)?
+    var onPageTopChanged: (() -> Void)?
     
     private var topConstraint: NSLayoutConstraint?
     private var bottomConstraint: NSLayoutConstraint?
@@ -161,6 +162,9 @@ final class ContentView: UIView {
     
     private func configureNavigationGestures() {
         navigationGestureController.delegate = self
+        webContentView.onPageTopChanged = { [weak self] in
+            self?.onPageTopChanged?()
+        }
         
         webContentView.onVerticalScroll = { [weak self] delta, position in
             self?.onVerticalScroll?(delta, position)

@@ -70,6 +70,7 @@ final class BrowserViewController: UIViewController {
     private let allowsSidebarHosting: Bool
     private(set) var startup: TabStartup?
     private var shouldRestoreContentFocus = false
+    private var isBrowserViewVisible = false
     var tabBarDropSessions = Set<ObjectIdentifier>()
     private(set) var browserLayout = BrowserLayout.initial(
         interfaceIdiom: UIDevice.current.userInterfaceIdiom
@@ -81,6 +82,7 @@ final class BrowserViewController: UIViewController {
     let contentView = ContentView()
     lazy var browserChrome = BrowserChrome()
     var tabBar: TabBar { return browserChrome.tabBar }
+    private let pageStatusBar = PageStatusBarController()
     
     private(set) lazy var toolbarController = ToolbarController(
         browserChrome: browserChrome,
@@ -142,6 +144,9 @@ final class BrowserViewController: UIViewController {
     // MARK: - Lifecycle
     
     override var preferredStatusBarStyle: UIStatusBarStyle {
+        if !pageStatusBar.view.isHidden {
+            return pageStatusBar.preferredStatusBarStyle
+        }
         if #available(iOS 26.0, *) {
             return .default
         }
@@ -257,6 +262,7 @@ final class BrowserViewController: UIViewController {
     
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isBrowserViewVisible = true
         toolbarController.unlock(for: .viewPresentation)
         performContentLifecycle {
             syncBrowserNavigationChrome(animated: animated)
@@ -265,7 +271,9 @@ final class BrowserViewController: UIViewController {
     
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        isBrowserViewVisible = false
         performContentLifecycle {
+            pageStatusBar.update(session: nil, backgroundColor: .systemBackground)
             toolbarController.lock(for: .viewPresentation)
             shouldRestoreContentFocus =
             tabManager.selectedTab?.session.engineView?.isFirstResponder == true
@@ -280,6 +288,7 @@ final class BrowserViewController: UIViewController {
             browserChrome.syncSidebarButton(splitViewController: splitViewController)
             downloadsCoordinator.syncToolbarButtonState()
             updateBrowserLayout(animated: false)
+            refreshPageStatusBarSample()
             if shouldRestoreContentFocus {
                 shouldRestoreContentFocus = false
                 requestContentKeyboardFocus()
@@ -300,10 +309,14 @@ final class BrowserViewController: UIViewController {
         )
         homepageOverlayCoordinator.updateVisibleContentInsets()
         invalidateNavigationThumbnailsIfNeeded()
+        updatePageStatusBar()
     }
     
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        if isViewLoaded, previousTraitCollection?.hasDifferentColorAppearance(comparedTo: traitCollection) == true {
+            updatePageStatusBar(invalidateSample: true)
+        }
         let changesBrowserLayout = previousTraitCollection.map(traitCollection.hasDifferentBrowserLayout(comparedTo:)) ?? true
         guard changesBrowserLayout else {
             return
@@ -376,6 +389,13 @@ final class BrowserViewController: UIViewController {
     private func configureBrowserInterface() {
         contentView.keyCommandDelegate = self
         contentView.onAppearanceChanged = { [weak self] in
+            self?.updatePageStatusBar()
+            self?.setNeedsStatusBarAppearanceUpdate()
+        }
+        contentView.onPageTopChanged = { [weak self] in
+            self?.pageStatusBar.requestSample()
+        }
+        pageStatusBar.onColorChanged = { [weak self] in
             self?.setNeedsStatusBarAppearanceUpdate()
         }
         
@@ -391,6 +411,7 @@ final class BrowserViewController: UIViewController {
         
         view.addSubview(tabOverview.backdropView)
         view.addSubview(contentView)
+        view.addSubview(pageStatusBar.view)
         view.addSubview(tabOverview)
         view.addSubview(browserChrome)
         contentView.configureLayout(
@@ -403,6 +424,13 @@ final class BrowserViewController: UIViewController {
             contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             contentView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor).withPriority(.defaultHigh),
             contentView.bottomAnchor.constraint(equalTo: browserChrome.bottomToolbarTopAnchor).withPriority(.defaultHigh),
+            pageStatusBar.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pageStatusBar.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            pageStatusBar.view.topAnchor.constraint(equalTo: view.topAnchor),
+            pageStatusBar.view.bottomAnchor.constraint(
+                equalTo: view.safeAreaLayoutGuide.topAnchor,
+                constant: PageStatusBarView.fadeHeight
+            ),
             browserChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             browserChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             browserChrome.topAnchor.constraint(equalTo: view.topAnchor),
@@ -739,7 +767,41 @@ final class BrowserViewController: UIViewController {
         applyTabOverviewLayout()
         applyBrowserChromeLayout(animated: animated)
         updateNavigationButtons()
+        updatePageStatusBar()
         setNeedsStatusBarAppearanceUpdate()
+    }
+
+    func updatePageStatusBar(invalidateSample: Bool = false) {
+        guard isViewLoaded, !sidebarCoordinator.hostsSidebar else { return }
+        let tab = tabManager.selectedTab
+        // Limit the prototype to phone portrait with bottom chrome and a visible web page.
+        let showsPageColor = browserLayout.chromeMode == .phone
+        && isBrowserViewVisible
+        && !isShowingFullscreenMedia
+        && !tabOverview.isPresented
+        && !tabOverview.isTransitionRunning
+        && contentView.state == .browsing
+        && tab.map { !homepageOverlayCoordinator.isHomepageTab($0) } == true
+        && tab?.state.loadError == nil
+        && tab?.state.restorationThumbnail == nil
+        && view.safeAreaInsets.top > 0
+        let wasHidden = pageStatusBar.view.isHidden
+        pageStatusBar.update(
+            session: showsPageColor ? tab?.session : nil,
+            backgroundColor: tab.map { sessionManager.pageBackgroundColor(for: $0.session) } ?? .systemBackground,
+            allowsSampling: tab?.state.loadingState.isLoading == false
+        )
+        if invalidateSample {
+            pageStatusBar.invalidateSample()
+        }
+        if wasHidden != pageStatusBar.view.isHidden {
+            setNeedsStatusBarAppearanceUpdate()
+        }
+    }
+
+    @objc func refreshPageStatusBarSample() {
+        updatePageStatusBar()
+        pageStatusBar.requestSample()
     }
     
     private func applyFullscreenLayout() {
@@ -879,6 +941,12 @@ final class BrowserViewController: UIViewController {
     // MARK: - Notifications
     
     private func observeNotifications() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(refreshPageStatusBarSample),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(setNeedsStatusBarAppearanceUpdate),

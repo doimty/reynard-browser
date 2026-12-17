@@ -123,6 +123,7 @@ extension BrowserViewController: TabManagerDelegate {
         }
         
         addonCoordinator.handleSelectedTabSessionReplacement(from: previousSession, to: replacementSession)
+        updatePageStatusBar(invalidateSample: true)
     }
     
     func tabManager(_ tabManager: TabManager, didUpdate tab: Tab, reason: TabManagerUpdateReason) {
@@ -161,6 +162,7 @@ extension BrowserViewController: TabManagerDelegate {
                 updateNavigationButtons()
                 updatePageActionButtons()
                 homepageOverlayCoordinator.updatePresentation(animated: true)
+                updatePageStatusBar(invalidateSample: true)
                 requestHomepageAddressBarFocus()
             }
             
@@ -181,6 +183,7 @@ extension BrowserViewController: TabManagerDelegate {
                 contentView.updateLoadError(for: tab)
                 refreshAddressBar()
                 homepageOverlayCoordinator.updatePresentation(animated: false)
+                updatePageStatusBar()
                 toolbarController.reset()
             }
             
@@ -192,11 +195,15 @@ extension BrowserViewController: TabManagerDelegate {
                 )
                 
                 if tab.state.loadingState.isLoading {
+                    if tab.state.loadingState.progress == 0 {
+                        updatePageStatusBar(invalidateSample: true)
+                    }
                     contentView.updateLoadError(for: tab)
                     contentView.resetScrollTracking()
                     toolbarController.lock(for: .pageNavigation)
                 } else {
                     toolbarController.unlock(for: .pageNavigation)
+                    refreshPageStatusBarSample()
                 }
                 
                 if !tab.state.loadingState.isLoading {
@@ -220,10 +227,12 @@ extension BrowserViewController: TabManagerDelegate {
             }
             
             contentView.setPageBackgroundColor(sessionManager.pageBackgroundColor(for: tab.session))
+            refreshPageStatusBarSample()
             
         case .firstContentfulPaint:
             if isSelectedTab {
                 contentView.finishHistoryLoad()
+                refreshPageStatusBarSample()
             }
             
         case .readerMode:

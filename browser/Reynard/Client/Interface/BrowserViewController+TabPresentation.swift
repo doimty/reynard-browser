@@ -163,6 +163,7 @@ extension BrowserViewController: TabBarDataSource, TabOverviewDataSource, TabOve
     
     func tabOverviewDidFinishDismissal() {
         toolbarController.unlock(for: .tabOverview)
+        refreshPageStatusBarSample()
         _setNeedsUpdateOfMultitaskingDragExclusionRects()
         requestHomepageAddressBarFocus()
         requestContentKeyboardFocus()
