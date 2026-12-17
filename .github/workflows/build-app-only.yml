@@ -30,11 +30,10 @@ on:
   # This bootstraps a cross-run artifact without altering the normal build path.
   pull_request:
     branches: [zh-hans/upstream-main]
-    types: [opened, synchronize, reopened]
+    types: [opened, reopened]
     paths:
       - .github/workflows/build-app-only.yml
       - .github/workflows/scripts/app_only.py
-      - .github/workflows/build-app.yml
       - browser/**
 
 permissions:
@@ -62,6 +61,9 @@ jobs:
 
       - name: Set reusable bundle directory
         run: echo "BUNDLE=$RUNNER_TEMP/reusable-gecko" >> "$GITHUB_ENV"
+
+      - name: Test compatibility and archive validation
+        run: PYTHONDONTWRITEBYTECODE=1 python3 .github/workflows/scripts/test_app_only.py
 
       - name: Set up compatible Xcode
         uses: maxim-lobanov/setup-xcode@v1

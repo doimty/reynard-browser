@@ -210,13 +210,18 @@ def prepare(args):
         matches = [a for a in artifacts if str(a["id"]) == args.artifact or a["name"] == args.artifact]
         require(len(matches) == 1 and not matches[0]["expired"], "Artifact missing, ambiguous or expired")
         artifact = matches[0]
-        checked_zip_extract(api(f"actions/artifacts/{artifact['id']}/zip", binary=True), bundle)
+        archive = api(f"actions/artifacts/{artifact['id']}/zip", binary=True)
+        require(artifact.get("digest") == "sha256:" + hashlib.sha256(archive).hexdigest(),
+                "GitHub artifact digest mismatch")
+        checked_zip_extract(archive, bundle)
         manifest = json.loads((bundle / "gecko-provenance.json").read_text())
         require(manifest["schema"] == 1 and manifest["kind"] == "completed-gecko-app-inputs", "Not a completed dist")
         require(manifest["compatibility"] == current, "Gecko compatibility mismatch; perform a new engine build")
         require(manifest["compatibility_key"] == digest_json(current), "Compatibility key mismatch")
         require(manifest["export"]["run_id"] == run["id"], "Artifact producer run mismatch")
         require(manifest["export"]["commit"] == run["head_sha"], "Artifact producer commit mismatch")
+        require(manifest["export"]["repository"] == os.environ["GITHUB_REPOSITORY"], "Artifact producer repository mismatch")
+        require(set(manifest["files"]) == {"gecko-dist.tar", "app-deps.tar"}, "Incomplete app-build input bundle")
         for filename, entry in manifest["files"].items():
             require(filename in {"gecko-dist.tar", "app-deps.tar"}, "Invalid manifest path")
             require(sha256(bundle / filename) == entry["sha256"], "Artifact checksum mismatch: " + filename)
