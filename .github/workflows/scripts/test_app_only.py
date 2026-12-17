@@ -40,11 +40,11 @@ class CompatibilityTests(unittest.TestCase):
                 with patch.object(app_only, "command", side_effect=lambda *args: original(*args, cwd=root)):
                     baseline = app_only.source_inputs("HEAD")
                     (root / "browser/UI.swift").write_text("new status bar\n")
-                    git("add", ".")
+                    git("add", "browser/UI.swift")
                     git("commit", "-qm", "UI only")
                     self.assertEqual(baseline, app_only.source_inputs("HEAD"))
                     (root / "patches/widget.patch").write_text("changed engine ABI\n")
-                    git("add", ".")
+                    git("add", "patches/widget.patch")
                     git("commit", "-qm", "engine patch")
                     self.assertNotEqual(baseline, app_only.source_inputs("HEAD"))
 
