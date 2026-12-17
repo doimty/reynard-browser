@@ -7,8 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag
+        description: Release tag
         required: true
+        type: string
+      verified_run_id:
+        description: Successful branch build to publish without rebuilding (optional)
+        default: ''
         type: string
 
 permissions:
@@ -17,7 +21,7 @@ permissions:
 jobs:
   resolve-tag:
     name: Resolve release tag
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verified_run_id == '' }}
     runs-on: ubuntu-latest
     outputs:
       commit: ${{ steps.revision.outputs.commit }}
@@ -40,7 +44,7 @@ jobs:
     # No repository-owner check in this fork (upstream gates on
     # 'minh-ton'); the fork builds its own releases.
     if: >-
-      ${{ !cancelled() &&
+      ${{ !cancelled() && inputs.verified_run_id == '' &&
         (github.event_name == 'push' || needs.resolve-tag.result == 'success') }}
     uses: ./.github/workflows/build.yml
     with:
@@ -71,3 +75,53 @@ jobs:
           files: |
             dist/Reynard.ipa
             dist/Reynard-TrollStore.tipa
+
+  publish-verified:
+    name: Publish verified branch build
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.verified_run_id != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    concurrency:
+      group: reynard-publish-${{ inputs.tag }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      VERIFIED_RUN_ID: ${{ inputs.verified_run_id }}
+      EXPECTED_COMMIT: ${{ github.sha }}
+    steps:
+      - name: Check out release sources
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify source build
+        run: python3 .github/publish_verified.py check-run
+
+      - name: Download verified packages
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.verified_run_id }}
+          pattern: Reynard*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify packages and prepare Chinese release notes
+        run: python3 .github/publish_verified.py check-packages
+
+      # GITHUB_TOKEN creates the tag without triggering a duplicate tag build.
+      # Keep the release a draft until both verified packages are attached.
+      - name: Publish release with verified assets
+        run: python3 .github/publish_verified.py publish
+
+      - name: Synchronize application update source
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install requests
+          python3 .github/update_source.py
+          gh release upload 0.0.1-a1 .github/source.json --clobber
