@@ -10,21 +10,14 @@ import os.log
 /// A color extension of the page; the Gecko viewport stays inside the safe area.
 final class PageStatusBarController: NSObject {
     private enum UX {
-        // Match ToolbarController's 0.2s snap; this is a color transition, not an edge fade.
-        static let colorTransitionDuration: TimeInterval = 0.2
-        static let colorChangeThreshold: CGFloat = 2 / 255
-        static let snapshotPixelWidth: CGFloat = 32
-        static let sampleHeight: CGFloat = 6
-        static let sampleCount = 32
-        static let maximumChannelDifference = 40
+        static let snapshotPixelWidth: CGFloat = 160
     }
 
     let view = PageStatusBarView()
-    var onColorChanged: (() -> Void)?
+    var onColorChanged: ((UIColor?) -> Void)?
 
     private weak var session: GeckoSession?
-    private var fallbackColor: UIColor = .systemBackground
-    private var sampledColor: UIColor?
+    private var colors = PageStatusBarColorState<UIColor>(fallbackColor: .systemBackground)
     private var appliedColor: UIColor?
     private var acceptsSnapshots = true
     private var isSceneDeactivating = false
@@ -35,12 +28,14 @@ final class PageStatusBarController: NSObject {
     private var completedCaptures = 0
     private static let performanceLog = OSLog(subsystem: "com.reynard.browser", category: "PageStatusBar")
 
+    var pageTopColor: UIColor? { view.isHidden ? nil : backgroundColor }
+
     var preferredStatusBarStyle: UIStatusBarStyle {
         return (appliedColor ?? backgroundColor).isLightColor(in: view.traitCollection) ? .darkContent : .lightContent
     }
 
     private var backgroundColor: UIColor {
-        return sampledColor ?? fallbackColor
+        return colors.color
     }
 
     override init() {
@@ -77,13 +72,17 @@ final class PageStatusBarController: NSObject {
         let changesSession = self.session !== session
         let changesPaintReadiness = self.acceptsSnapshots != acceptsSnapshots
         self.acceptsSnapshots = acceptsSnapshots
-        fallbackColor = Self.opaqueColor(backgroundColor, in: view.traitCollection)
+        colors.update(page: session, fallbackColor: Self.opaqueColor(backgroundColor, in: view.traitCollection))
+        let wasHidden = view.isHidden
         view.isHidden = session == nil
         self.session = session
         if changesSession || changesPaintReadiness || invalidateSample {
             self.invalidateSample()
         } else {
             applyColor()
+        }
+        if changesSession || wasHidden != view.isHidden {
+            onColorChanged?(view.isHidden ? nil : colors.color)
         }
         updateSamplingSchedule()
     }
@@ -92,10 +91,9 @@ final class PageStatusBarController: NSObject {
     func invalidateSample() {
         sampling.invalidate()
         cancelPendingSample()
-        sampledColor = nil
-        // A document/tab switch must never animate through the previous page's color.
-        // The current document's canvas is installed synchronously, then corrected.
-        applyColor(reset: true)
+        // Invalidating callbacks must not insert the system/canvas color between paints.
+        // Session changes restore that session's last valid edge in update().
+        applyColor()
         requestSample(immediately: true)
     }
 
@@ -211,12 +209,12 @@ final class PageStatusBarController: NSObject {
 
             // Keep the last valid color on capture failure, avoiding a canvas-colored flash.
             if let image {
-                self.sampledColor = Self.pageTopColor(in: image, over: self.fallbackColor)
-                self.applyColor(animated: true)
+                self.colors.accept(Self.pageTopColor(in: image))
+                self.applyColor()
             }
             if self.completedCaptures % 32 == 0 {
                 os_log(
-                    "32px capture median=%.2fms, color analysis=%.2fms, recheck=%.0fms",
+                    "160px capture median=%.2fms, color analysis=%.2fms, recheck=%.0fms",
                     log: Self.performanceLog, type: .info,
                     self.sampling.medianCaptureCost * 1_000,
                     (CACurrentMediaTime() - analysisStart) * 1_000,
@@ -228,26 +226,15 @@ final class PageStatusBarController: NSObject {
         }
     }
 
-    private func applyColor(animated: Bool = false, reset: Bool = false) {
+    private func applyColor() {
         let color = backgroundColor
-        if !reset, let appliedColor, Self.colorsMatch(appliedColor, color) { return }
-        let animates = animated && appliedColor != nil && !view.isHidden && view.window != nil
-        && !UIAccessibility.isReduceMotionEnabled
+        if let appliedColor, Self.colorsMatch(appliedColor, color) { return }
         appliedColor = color
-        let changes = {
+        view.layer.removeAllAnimations()
+        UIView.performWithoutAnimation {
             self.view.backgroundColor = color
-            // Change text contrast in the same animation as its actual opaque background.
-            self.onColorChanged?()
-        }
-        if animates {
-            UIView.animate(
-                withDuration: UX.colorTransitionDuration, delay: 0,
-                options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseInOut],
-                animations: changes
-            )
-        } else {
-            view.layer.removeAllAnimations()
-            UIView.performWithoutAnimation(changes)
+            // Update the exposed overscroll backing and text in this same transaction.
+            self.onColorChanged?(self.view.isHidden ? nil : color)
         }
     }
 
@@ -258,7 +245,7 @@ final class PageStatusBarController: NSObject {
               rhs.getRed(&otherRed, green: &otherGreen, blue: &otherBlue, alpha: &otherAlpha) else {
             return lhs.isEqual(rhs)
         }
-        return max(abs(red - otherRed), abs(green - otherGreen), abs(blue - otherBlue)) <= UX.colorChangeThreshold
+        return max(abs(red - otherRed), abs(green - otherGreen), abs(blue - otherBlue)) < 0.5 / 255
     }
 
     private static func opaqueColor(_ color: UIColor, in traits: UITraitCollection) -> UIColor {
@@ -277,53 +264,42 @@ final class PageStatusBarController: NSObject {
         )
     }
 
-    private static func pageTopColor(in image: UIImage, over background: UIColor) -> UIColor? {
-        guard image.size.width > 0, image.size.height > 0 else { return nil }
-        let size = CGSize(width: CGFloat(UX.sampleCount), height: 1)
+    private static func pageTopColor(in image: UIImage) -> UIColor? {
+        guard image.size.width > 0, image.size.height > 0,
+              let source = image.cgImage else { return nil }
+        let width = source.width
+        let size = CGSize(width: CGFloat(width), height: 1)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.preferredRange = .standard
-        format.opaque = true
+        format.opaque = false
         let strip = UIGraphicsImageRenderer(size: size, format: format).image { context in
-            background.setFill()
-            context.fill(CGRect(origin: .zero, size: size))
-            // UIImage.draw honors Gecko's down-mirrored snapshot orientation.
+            context.cgContext.interpolationQuality = .none
+            context.cgContext.setShouldAntialias(false)
+            // Honor Gecko's down-mirrored orientation at the snapshot's pixel scale.
+            // Keep the first pixel row; do not squeeze six points of header into it.
             image.draw(in: CGRect(
                 x: 0, y: 0, width: size.width,
-                height: image.size.height / min(UX.sampleHeight, image.size.height)
+                height: image.size.height * size.width / image.size.width
             ))
         }
         guard let cgImage = strip.cgImage else { return nil }
-        var pixels = [UInt8](repeating: 0, count: UX.sampleCount * 4)
+        var pixels = [UInt8](repeating: 0, count: width * 4)
         let rendered = pixels.withUnsafeMutableBytes { bytes -> Bool in
             guard let context = CGContext(
-                data: bytes.baseAddress, width: UX.sampleCount, height: 1,
-                bitsPerComponent: 8, bytesPerRow: UX.sampleCount * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
+                data: bytes.baseAddress, width: width, height: 1,
+                bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
                 bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
             ) else { return false }
             context.draw(cgImage, in: CGRect(origin: .zero, size: size))
             return true
         }
-        guard rendered else { return nil }
-
-        // Median channels reduce the influence of text/icons on a mostly solid header.
-        func median(_ channel: Int) -> Int {
-            let values = (0..<UX.sampleCount).map { pixels[$0 * 4 + channel] }.sorted()
-            return Int(values[UX.sampleCount / 2])
-        }
-        let channels = (0..<3).map(median)
-        let matchingSamples = (0..<UX.sampleCount).filter { sample in
-            (0..<3).allSatisfy { channel in
-                abs(Int(pixels[sample * 4 + channel]) - channels[channel]) <= UX.maximumChannelDifference
-            }
-        }.count
-        // Photos and multicolored headers have no single useful extension color.
-        guard matchingSamples * 3 >= UX.sampleCount * 2 else { return nil }
+        guard rendered, let color = PageStatusBarColorSampler.color(inRGBA: pixels) else { return nil }
         return UIColor(
-            red: CGFloat(channels[0]) / 255,
-            green: CGFloat(channels[1]) / 255,
-            blue: CGFloat(channels[2]) / 255,
+            red: CGFloat(color.red) / 255,
+            green: CGFloat(color.green) / 255,
+            blue: CGFloat(color.blue) / 255,
             alpha: 1
         )
     }

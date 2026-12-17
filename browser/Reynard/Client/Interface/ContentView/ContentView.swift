@@ -507,6 +507,10 @@ final class ContentView: UIView {
         webContentView.setPageBackgroundColor(color)
         onAppearanceChanged?()
     }
+
+    func setPageTopColor(_ color: UIColor?) {
+        webContentView.setPageTopColor(color)
+    }
     
     func updateRestorationThumbnail(for tab: Tab) {
         webContentView.updateRestorationThumbnail(for: tab, animated: true)

@@ -25,6 +25,8 @@ final class WebContentView: UIView, UIScrollViewDelegate {
     private var awaitsScrollInteraction = true
     private var pageBackgroundTopConstraint: NSLayoutConstraint?
     private var pageBackgroundBottomConstraint: NSLayoutConstraint?
+    private var pageCanvasColor: UIColor = .systemBackground
+    private var pageTopColor: UIColor?
     
     let contentContainerView = UIView()
     private let webView = GeckoView()
@@ -91,6 +93,16 @@ final class WebContentView: UIView, UIScrollViewDelegate {
         scrollToTopTriggerView.showsVerticalScrollIndicator = false
         scrollToTopTriggerView.contentInsetAdjustmentBehavior = .never
         refreshScrollView.delegate = self
+        if #available(iOS 26.0, *) {
+            // These scroll views only drive refresh/status-bar taps; Gecko draws
+            // the page. Their automatic edge effects must not decorate its seam.
+            for scrollView in [scrollToTopTriggerView, refreshScrollView] {
+                scrollView.topEdgeEffect.isHidden = true
+                scrollView.bottomEdgeEffect.isHidden = true
+                scrollView.leftEdgeEffect.isHidden = true
+                scrollView.rightEdgeEffect.isHidden = true
+            }
+        }
         refreshControl.addTarget(self, action: #selector(refreshControlDidTrigger), for: .valueChanged)
         webView.interactionDelegate = self
         pageBackgroundView.backgroundColor = .systemBackground
@@ -200,25 +212,57 @@ final class WebContentView: UIView, UIScrollViewDelegate {
             CGPoint(x: -contentOffset.x, y: -contentOffset.y),
             clipTop: refreshScrollView.frame.minY - webView.frame.minY
         )
+        // Gecko translates its compositor layer, exposing the native engine view's
+        // background during pull-to-refresh. The canvas may still be system black.
+        updateEngineBackingColor()
     }
 
     func setTab(_ tab: Tab?, pageBackgroundColor: UIColor? = nil) {
         updateLoadError(for: tab)
         updateRestorationThumbnail(for: tab, animated: false)
-        pageBackgroundView.backgroundColor = pageBackgroundColor ?? .systemBackground
-        updateRefreshControlStyle()
+        pageCanvasColor = pageBackgroundColor ?? .systemBackground
         
         guard webView.session !== tab?.session else {
+            applyPageBackingColor()
             return
         }
+        pageTopColor = nil
         resetScrollTracking()
         refreshScrollView.reset()
         webView.session = tab?.session
+        applyPageBackingColor()
     }
     
     func setPageBackgroundColor(_ color: UIColor) {
-        pageBackgroundView.backgroundColor = color
+        pageCanvasColor = color
+        applyPageBackingColor()
+    }
+
+    func setPageTopColor(_ color: UIColor?) {
+        pageTopColor = color
+        applyPageBackingColor()
+    }
+
+    private func applyPageBackingColor() {
+        let color = pageTopColor ?? pageCanvasColor
+        UIView.performWithoutAnimation {
+            if pageBackgroundView.backgroundColor?.isEqual(color) != true {
+                pageBackgroundView.backgroundColor = color
+            }
+            // Both native backgrounds can be exposed by the translated compositor.
+            if webView.backgroundColor?.isEqual(color) != true {
+                webView.backgroundColor = color
+            }
+            updateEngineBackingColor()
+        }
         updateRefreshControlStyle()
+    }
+
+    private func updateEngineBackingColor() {
+        let color = pageTopColor ?? pageCanvasColor
+        guard let engineView = webView.session?.engineView,
+              engineView.backgroundColor?.isEqual(color) != true else { return }
+        UIView.performWithoutAnimation { engineView.backgroundColor = color }
     }
     
     func updateRestorationThumbnail(for tab: Tab?, animated: Bool) {
@@ -278,6 +322,7 @@ final class WebContentView: UIView, UIScrollViewDelegate {
     
     func restoreInteraction(for session: GeckoSession) {
         webView.session = session
+        updateContentTranslation()
     }
     
     func addWebViewInteraction(_ interaction: UIInteraction) {
@@ -378,9 +423,12 @@ final class WebContentView: UIView, UIScrollViewDelegate {
         guard let pageBackgroundColor = pageBackgroundView.backgroundColor else {
             return
         }
-        refreshControl.overrideUserInterfaceStyle = pageBackgroundColor.isLightColor(in: traitCollection)
+        let style: UIUserInterfaceStyle = pageBackgroundColor.isLightColor(in: traitCollection)
         ? .light
         : .dark
+        if refreshControl.overrideUserInterfaceStyle != style {
+            refreshControl.overrideUserInterfaceStyle = style
+        }
     }
 }
 
@@ -511,6 +559,14 @@ private final class RefreshScrollView: UIScrollView {
     
     func endPan() {
         isPanning = false
+        // Cancellation/session changes can omit the APZ overscroll-end callback.
+        // Give its velocity callback this turn, then settle any stranded offset.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isPanning, self.bounceDisplayLink == nil else { return }
+            self.overscrollOrigin = nil
+            self.velocity = .zero
+            self.startBounce()
+        }
     }
     
     func updateOverscroll(_ overscroll: CGPoint) {

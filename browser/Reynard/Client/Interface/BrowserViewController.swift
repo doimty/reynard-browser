@@ -396,7 +396,8 @@ final class BrowserViewController: UIViewController {
         contentView.onPageTopChanged = { [weak self] in
             self?.pageStatusBar.requestSample()
         }
-        pageStatusBar.onColorChanged = { [weak self] in
+        pageStatusBar.onColorChanged = { [weak self] color in
+            self?.contentView.setPageTopColor(color)
             self?.setNeedsStatusBarAppearanceUpdate()
         }
         
@@ -811,6 +812,9 @@ final class BrowserViewController: UIViewController {
             acceptsSnapshots: tab?.state.awaitsPageStatusBarPaint == false,
             invalidateSample: invalidateSample
         )
+        // Layout can select the session before ContentView has embedded it. Reapply
+        // after embedding even when this tab has the same color as the previous one.
+        contentView.setPageTopColor(pageStatusBar.pageTopColor)
         if wasHidden != pageStatusBar.view.isHidden {
             setNeedsStatusBarAppearanceUpdate()
         }
