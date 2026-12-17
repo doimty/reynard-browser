@@ -1,0 +1,178 @@
+name: Build app only (reuse Gecko)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gecko_run_id:
+        description: Successful run exporting the completed Gecko bundle
+        required: true
+        type: string
+      gecko_artifact:
+        description: Gecko bundle artifact ID or exact name (empty only for PR cache bootstrap)
+        required: true
+        type: string
+      variant:
+        type: choice
+        options: [standard]
+        default: standard
+  workflow_call:
+    inputs:
+      gecko_run_id:
+        required: true
+        type: string
+      gecko_artifact:
+        required: true
+        type: string
+      variant:
+        default: standard
+        type: string
+  # A same-repository PR can read the base branch's legacy completed-dist cache.
+  # This bootstraps a cross-run artifact without altering the normal build path.
+  pull_request:
+    branches: [zh-hans/upstream-main]
+    types: [opened, reopened]
+    paths:
+      - .github/workflows/build-app-only.yml
+      - .github/workflows/scripts/app_only.py
+      - browser/**
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: reynard-app-only-${{ github.head_ref || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  app-only:
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'feat/statusbar-immersive') }}
+    runs-on: xcode-27
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out app source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set reusable bundle directory
+        run: echo "BUNDLE=$RUNNER_TEMP/reusable-gecko" >> "$GITHUB_ENV"
+
+      - name: Test compatibility and archive validation
+        run: PYTHONDONTWRITEBYTECODE=1 python3 .github/workflows/scripts/test_app_only.py
+
+      - name: Set up compatible Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+
+      - name: Set up compatible Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.1'
+          targets: aarch64-apple-ios
+
+      - name: Verify successful source and compatibility
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.gecko_run_id || '49829354401' }}
+          SOURCE_ARTIFACT: ${{ inputs.gecko_artifact }}
+          VARIANT: ${{ inputs.variant || 'standard' }}
+        run: |
+          python3 .github/workflows/scripts/app_only.py prepare --bundle "$BUNDLE" \
+            --run-id "$SOURCE_RUN" --artifact "$SOURCE_ARTIFACT" --variant "$VARIANT"
+
+      - name: Restore completed legacy Gecko dist
+        if: ${{ steps.source.outputs.mode == 'legacy-cache' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/gecko-dist.tar
+          key: ${{ steps.source.outputs.cache_key }}
+          fail-on-cache-miss: true
+
+      - name: Restore dependency cache
+        if: ${{ steps.source.outputs.mode == 'legacy-cache' }}
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            browser/Reynard/ThirdParty/idevice/libidevice_ffi.a
+            browser/Reynard/ThirdParty/ZIPFoundation/libZIPFoundation.a
+            browser/Reynard/ThirdParty/ZIPFoundation/ZIPFoundation.swiftmodule
+          key: ${{ steps.source.outputs.deps_key }}
+
+      - name: Restore and verify Gecko inputs
+        run: |
+          python3 .github/workflows/scripts/app_only.py restore --bundle "$BUNDLE" \
+            --cache-archive "$RUNNER_TEMP/gecko-dist.tar"
+
+      - name: Compile dependencies on legacy cache miss
+        if: ${{ steps.source.outputs.mode == 'legacy-cache' && steps.deps.outputs.cache-hit != 'true' }}
+        run: ./tools/development/build-deps.sh
+
+      - name: Export complete reusable Gecko and dependency inputs
+        run: python3 .github/workflows/scripts/app_only.py export --bundle "$BUNDLE"
+
+      - name: Upload reusable inputs with provenance (90 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gecko-app-inputs-standard-${{ steps.source.outputs.compatibility_key }}
+          path: |
+            ${{ runner.temp }}/reusable-gecko/gecko-dist.tar
+            ${{ runner.temp }}/reusable-gecko/app-deps.tar
+            ${{ runner.temp }}/reusable-gecko/gecko-provenance.json
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 1
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Build app archive (no mach, no Nightly)
+        run: |
+          set -o pipefail
+          ./tools/release/build-app.sh --no-signing 2>&1 | tee "$RUNNER_TEMP/app-only-xcodebuild.log"
+
+      - name: Package standard IPA and TrollStore TIPA
+        run: |
+          ./tools/release/create-ipa.sh
+          ./tools/release/create-ipa.sh --trollstore
+
+      - name: Verify packages and write provenance
+        run: python3 .github/workflows/scripts/app_only.py verify-packages --bundle "$BUNDLE"
+
+      - name: Upload TrollStore package and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reynard-TrollStore.tipa
+          path: |
+            dist/Reynard-TrollStore.tipa
+            dist/app-only-provenance.json
+            dist/SHA256SUMS
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload standard package and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reynard.ipa
+          path: |
+            dist/Reynard.ipa
+            dist/app-only-provenance.json
+            dist/SHA256SUMS
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-only-build-log
+          path: ${{ runner.temp }}/app-only-xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 14

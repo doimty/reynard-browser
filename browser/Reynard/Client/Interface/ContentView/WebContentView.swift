@@ -38,6 +38,7 @@ final class WebContentView: UIView, UIScrollViewDelegate {
     
     weak var navigationGestureController: NavigationGestureController?
     var onVerticalScroll: ((CGFloat, CGFloat) -> Void)?
+    var onPageTopChanged: (() -> Void)?
     
     var keyCommandDelegate: GeckoViewKeyCommandDelegate? {
         get { return webView.keyCommandDelegate }
@@ -426,6 +427,9 @@ extension WebContentView: GeckoViewInteractionDelegate {
     
     func compositorScrollPositionDidChange(_ scrollY: Double, zoom: Double) {
         let currentState = (position: CGFloat(scrollY), zoomScale: CGFloat(zoom))
+        if currentState.position != lastScrollState?.position || currentState.zoomScale != lastScrollState?.zoomScale {
+            onPageTopChanged?()
+        }
         defer {
             lastScrollState = currentState
         }
