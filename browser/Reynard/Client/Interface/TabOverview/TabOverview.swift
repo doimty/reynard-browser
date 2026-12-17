@@ -167,12 +167,6 @@ final class TabOverview: UIView {
     let scrollingContainerView = UIView()
     let activeItemContainerView = UIView()
     let backdropView = UIView()
-    private let statusBarBlurView: VariableBlurView = {
-        let view = VariableBlurView()
-        view.direction = .down
-        view.dimmingTintColor = nil
-        return view
-    }()
     lazy var privateModeIntroView = makePrivateModeIntroView()
     let privateModeIntroDepth = TabOverviewInterpolatedValue(value: UX.alternateZOffset, decelerationFactor: UX.alternateItemDeceleration)
     
@@ -265,7 +259,6 @@ final class TabOverview: UIView {
     
     override func layoutSubviews() {
         super.layoutSubviews()
-        statusBarBlurView.frame = CGRect(origin: .zero, size: CGSize(width: bounds.width, height: safeAreaInsets.top))
         scrollingContainerView.frame = bounds
         reorderingAutoscroller.scrollableRect = bounds
         layOutPrivateModeIntro()
@@ -778,7 +771,6 @@ final class TabOverview: UIView {
     private func configureHierarchy() {
         addSubview(privateModeIntroView)
         addSubview(scrollingContainerView)
-        addSubview(statusBarBlurView)
     }
     
     private func configureConstraints() {

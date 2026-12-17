@@ -195,6 +195,10 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     var addressBarBottomAnchor: NSLayoutYAxisAnchor {
         return addressBar.bottomAnchor
     }
+
+    var allowsPageStatusBar: Bool {
+        return state?.mode == .phone && state?.position == .bottom && topToolbar.isHidden
+    }
     
     func minimizedToolbarHeight(for mode: BrowserChromeMode) -> CGFloat {
         let inset = mode == .phone ? safeAreaInsets.bottom : (state?.topInset ?? safeAreaInsets.top)

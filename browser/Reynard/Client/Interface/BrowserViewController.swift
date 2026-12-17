@@ -83,6 +83,7 @@ final class BrowserViewController: UIViewController {
     lazy var browserChrome = BrowserChrome()
     var tabBar: TabBar { return browserChrome.tabBar }
     private let pageStatusBar = PageStatusBarController()
+    private var pageStatusBarHeightConstraint: NSLayoutConstraint?
     
     private(set) lazy var toolbarController = ToolbarController(
         browserChrome: browserChrome,
@@ -419,6 +420,8 @@ final class BrowserViewController: UIViewController {
             bottomAnchor: view.bottomAnchor
         )
         
+        let statusBarHeight = pageStatusBar.view.heightAnchor.constraint(equalToConstant: 0).withPriority(.defaultHigh)
+        pageStatusBarHeightConstraint = statusBarHeight
         NSLayoutConstraint.activate([
             contentView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             contentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -427,7 +430,10 @@ final class BrowserViewController: UIViewController {
             pageStatusBar.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             pageStatusBar.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pageStatusBar.view.topAnchor.constraint(equalTo: view.topAnchor),
-            pageStatusBar.view.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            statusBarHeight,
+            pageStatusBar.view.heightAnchor.constraint(greaterThanOrEqualToConstant: 0),
+            pageStatusBar.view.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor),
+            pageStatusBar.view.bottomAnchor.constraint(lessThanOrEqualTo: contentView.topAnchor),
             browserChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             browserChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             browserChrome.topAnchor.constraint(equalTo: view.topAnchor),
@@ -769,10 +775,20 @@ final class BrowserViewController: UIViewController {
     }
 
     func updatePageStatusBar(invalidateSample: Bool = false) {
-        guard isViewLoaded, !sidebarCoordinator.hostsSidebar else { return }
+        guard isViewLoaded else { return }
         let tab = tabManager.selectedTab
-        // Limit the prototype to phone portrait with bottom chrome and a visible web page.
+        let contentTop = contentView.frame(in: view).minY
+        let safeAreaTop = view.safeAreaLayoutGuide.layoutFrame.minY
+        // Share the content edge exactly; rounding down can leave a bright pixel seam.
+        let height = max(0, min(safeAreaTop, contentTop) - view.bounds.minY)
+        // Check live preferences AND applied chrome, including layout transitions.
         let showsPageColor = browserLayout.chromeMode == .phone
+        && browserLayout.interfaceIdiom == .phone
+        && browserLayout.orientation == .portrait
+        && browserLayout.chromePosition == .bottom
+        && Prefs.AppearanceSettings.addressBarPosition == .bottom
+        && browserChrome.allowsPageStatusBar
+        && !sidebarCoordinator.hostsSidebar
         && isBrowserViewVisible
         && !isShowingFullscreenMedia
         && !tabOverview.isPresented
@@ -781,16 +797,20 @@ final class BrowserViewController: UIViewController {
         && tab.map { !homepageOverlayCoordinator.isHomepageTab($0) } == true
         && tab?.state.loadError == nil
         && tab?.state.restorationThumbnail == nil
-        && view.safeAreaInsets.top > 0
+        && height > 0
         let wasHidden = pageStatusBar.view.isHidden
+        // Geometry never animates through page content, even inside a layout animation.
+        UIView.performWithoutAnimation {
+            pageStatusBarHeightConstraint?.constant = showsPageColor ? height : 0
+            pageStatusBar.view.layer.removeAnimation(forKey: "bounds")
+            pageStatusBar.view.layer.removeAnimation(forKey: "position")
+        }
         pageStatusBar.update(
             session: showsPageColor ? tab?.session : nil,
             backgroundColor: tab.map { sessionManager.pageBackgroundColor(for: $0.session) } ?? .systemBackground,
-            allowsSampling: tab?.state.loadingState.isLoading == false
+            acceptsSnapshots: tab?.state.awaitsPageStatusBarPaint == false,
+            invalidateSample: invalidateSample
         )
-        if invalidateSample {
-            pageStatusBar.invalidateSample()
-        }
         if wasHidden != pageStatusBar.view.isHidden {
             setNeedsStatusBarAppearanceUpdate()
         }
@@ -798,7 +818,7 @@ final class BrowserViewController: UIViewController {
 
     @objc func refreshPageStatusBarSample() {
         updatePageStatusBar()
-        pageStatusBar.requestSample()
+        pageStatusBar.requestSample(immediately: true)
     }
     
     private func applyFullscreenLayout() {
@@ -1020,6 +1040,9 @@ final class BrowserViewController: UIViewController {
     }
     
     @objc func addressBarPositionDidChange() {
+        // Tear down before applying/animating top chrome; no stale overlay frame.
+        pageStatusBar.update(session: nil, backgroundColor: .systemBackground)
+        pageStatusBarHeightConstraint?.constant = 0
         updateBrowserLayout(animated: true)
     }
     

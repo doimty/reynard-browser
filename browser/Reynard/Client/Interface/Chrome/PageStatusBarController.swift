@@ -5,17 +5,15 @@
 
 import GeckoView
 import UIKit
+import os.log
 
 /// A color extension of the page; the Gecko viewport stays inside the safe area.
 final class PageStatusBarController: NSObject {
     private enum UX {
-        static let sampleInterval: TimeInterval = 0.4
-        static let colorRecheckInterval: TimeInterval = 2
-        static let lowPowerColorRecheckInterval: TimeInterval = 5
         // Match ToolbarController's 0.2s snap; this is a color transition, not an edge fade.
         static let colorTransitionDuration: TimeInterval = 0.2
         static let colorChangeThreshold: CGFloat = 2 / 255
-        static let snapshotPixelWidth: CGFloat = 64
+        static let snapshotPixelWidth: CGFloat = 32
         static let sampleHeight: CGFloat = 6
         static let sampleCount = 32
         static let maximumChannelDifference = 40
@@ -28,14 +26,14 @@ final class PageStatusBarController: NSObject {
     private var fallbackColor: UIColor = .systemBackground
     private var sampledColor: UIColor?
     private var appliedColor: UIColor?
-    private var allowsSampling = true
+    private var acceptsSnapshots = true
     private var isSceneDeactivating = false
-    private var generation = 0
+    private var sampling = PageStatusBarSamplingState()
     private var pendingSample: DispatchWorkItem?
-    private var isCapturing = false
-    private var needsSample = false
-    private var lastSampleTime: TimeInterval = 0
+    private var scheduledRequestID = 0
     private var colorRecheckTimer: Timer?
+    private var completedCaptures = 0
+    private static let performanceLog = OSLog(subsystem: "com.reynard.browser", category: "PageStatusBar")
 
     var preferredStatusBarStyle: UIStatusBarStyle {
         return (appliedColor ?? backgroundColor).isLightColor(in: view.traitCollection) ? .darkContent : .lightContent
@@ -49,6 +47,7 @@ final class PageStatusBarController: NSObject {
         super.init()
         view.onWindowChanged = { [weak self] in
             self?.isSceneDeactivating = false
+            self?.invalidateSample()
             self?.updateSamplingSchedule()
         }
         NotificationCenter.default.addObserver(
@@ -71,14 +70,18 @@ final class PageStatusBarController: NSObject {
         NotificationCenter.default.removeObserver(self)
     }
 
-    func update(session: GeckoSession?, backgroundColor: UIColor, allowsSampling: Bool = true) {
+    func update(
+        session: GeckoSession?, backgroundColor: UIColor,
+        acceptsSnapshots: Bool = true, invalidateSample: Bool = false
+    ) {
         let changesSession = self.session !== session
-        self.allowsSampling = allowsSampling
+        let changesPaintReadiness = self.acceptsSnapshots != acceptsSnapshots
+        self.acceptsSnapshots = acceptsSnapshots
         fallbackColor = Self.opaqueColor(backgroundColor, in: view.traitCollection)
         view.isHidden = session == nil
-        if changesSession {
-            self.session = session
-            invalidateSample()
+        self.session = session
+        if changesSession || changesPaintReadiness || invalidateSample {
+            self.invalidateSample()
         } else {
             applyColor()
         }
@@ -87,31 +90,40 @@ final class PageStatusBarController: NSObject {
 
     /// Invalidate even for a reload of the same URL; old snapshot callbacks must be ignored.
     func invalidateSample() {
-        generation += 1
-        pendingSample?.cancel()
-        pendingSample = nil
+        sampling.invalidate()
+        cancelPendingSample()
         sampledColor = nil
-        needsSample = false
-        applyColor()
-        requestSample()
+        // A document/tab switch must never animate through the previous page's color.
+        // The current document's canvas is installed synchronously, then corrected.
+        applyColor(reset: true)
+        requestSample(immediately: true)
     }
 
     /// Coalesce scroll updates and allow at most one compositor snapshot in flight.
-    func requestSample() {
+    func requestSample(immediately: Bool = false) {
         guard session != nil, canSample else { return }
-        needsSample = true
-        guard pendingSample == nil, !isCapturing else { return }
+        sampling.request(immediately: immediately)
+        if immediately { cancelPendingSample() }
+        scheduleRequestedSample()
+    }
 
-        let delay = max(0, UX.sampleInterval - (CACurrentMediaTime() - lastSampleTime))
+    private func scheduleRequestedSample() {
+        guard canSample, pendingSample == nil,
+              let delay = sampling.delay(
+                now: CACurrentMediaTime(), lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled
+              ) else { return }
+        scheduledRequestID += 1
+        let requestID = scheduledRequestID
         let work = DispatchWorkItem { [weak self] in
-            self?.capturePageTop()
+            guard let self, self.scheduledRequestID == requestID else { return }
+            self.capturePageTop()
         }
         pendingSample = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private var canSample: Bool {
-        return allowsSampling && !isSceneDeactivating && !view.isHidden
+        return !isSceneDeactivating && !view.isHidden
         && view.window?.windowScene?.activationState == .foregroundActive
     }
 
@@ -121,13 +133,11 @@ final class PageStatusBarController: NSObject {
         guard session != nil, canSample else {
             colorRecheckTimer?.invalidate()
             colorRecheckTimer = nil
-            pendingSample?.cancel()
-            pendingSample = nil
-            needsSample = false
+            cancelPendingSample()
+            sampling.cancelRequest()
             return
         }
-        let interval = ProcessInfo.processInfo.isLowPowerModeEnabled
-        ? UX.lowPowerColorRecheckInterval : UX.colorRecheckInterval
+        let interval = sampling.recheckInterval(lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         guard colorRecheckTimer?.timeInterval != interval else { return }
         colorRecheckTimer?.invalidate()
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
@@ -136,26 +146,35 @@ final class PageStatusBarController: NSObject {
                 self.updateSamplingSchedule()
                 return
             }
-            guard !self.isCapturing,
-                  CACurrentMediaTime() - self.lastSampleTime >= UX.sampleInterval else { return }
+            guard !self.sampling.isCapturing else { return }
             self.requestSample()
         }
-        timer.tolerance = interval * 0.2
+        timer.tolerance = Self.timerTolerance(interval)
         colorRecheckTimer = timer
         RunLoop.main.add(timer, forMode: .common)
-        requestSample()
+    }
+
+    private static func timerTolerance(_ interval: TimeInterval) -> TimeInterval {
+        return min(0.02, interval * 0.05)
+    }
+
+    private func cancelPendingSample() {
+        scheduledRequestID += 1
+        pendingSample?.cancel()
+        pendingSample = nil
     }
 
     @objc private func sceneDidActivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === view.window?.windowScene else { return }
         isSceneDeactivating = false
+        invalidateSample()
         updateSamplingSchedule()
     }
 
     @objc private func sceneWillDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === view.window?.windowScene else { return }
         isSceneDeactivating = true
-        generation += 1
+        sampling.invalidate()
         updateSamplingSchedule()
     }
 
@@ -172,20 +191,21 @@ final class PageStatusBarController: NSObject {
               engineView.window != nil,
               engineView.bounds.width > 1, engineView.bounds.height > 1 else { return }
 
-        needsSample = false
-        isCapturing = true
-        lastSampleTime = CACurrentMediaTime()
-        let capturedGeneration = generation
+        guard let capture = sampling.beginCapture(now: CACurrentMediaTime()) else { return }
+        let capturesPaintedDocument = acceptsSnapshots
         let capturedSize = engineView.bounds.size
         let scale = min(1, UX.snapshotPixelWidth / (capturedSize.width * engineView.contentScaleFactor))
         session.snapshot(scale: scale) { [weak self, weak session] image in
             guard let self else { return }
-            self.isCapturing = false
-            guard capturedGeneration == self.generation,
+            let isCurrent = self.sampling.finishCapture(capture, now: CACurrentMediaTime())
+            self.completedCaptures += 1
+            let analysisStart = CACurrentMediaTime()
+            guard isCurrent, capturesPaintedDocument, self.acceptsSnapshots,
                   self.session === session,
                   session?.engineView?.bounds.size == capturedSize,
                   self.canSample else {
-                self.requestSample()
+                self.updateSamplingSchedule()
+                self.scheduleRequestedSample()
                 return
             }
 
@@ -194,15 +214,23 @@ final class PageStatusBarController: NSObject {
                 self.sampledColor = Self.pageTopColor(in: image, over: self.fallbackColor)
                 self.applyColor(animated: true)
             }
-            if self.needsSample {
-                self.requestSample()
+            if self.completedCaptures % 32 == 0 {
+                os_log(
+                    "32px capture median=%.2fms, color analysis=%.2fms, recheck=%.0fms",
+                    log: Self.performanceLog, type: .info,
+                    self.sampling.medianCaptureCost * 1_000,
+                    (CACurrentMediaTime() - analysisStart) * 1_000,
+                    self.sampling.recheckInterval(lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled) * 1_000
+                )
             }
+            self.updateSamplingSchedule()
+            self.scheduleRequestedSample()
         }
     }
 
-    private func applyColor(animated: Bool = false) {
+    private func applyColor(animated: Bool = false, reset: Bool = false) {
         let color = backgroundColor
-        if let appliedColor, Self.colorsMatch(appliedColor, color) { return }
+        if !reset, let appliedColor, Self.colorsMatch(appliedColor, color) { return }
         let animates = animated && appliedColor != nil && !view.isHidden && view.window != nil
         && !UIAccessibility.isReduceMotionEnabled
         appliedColor = color
@@ -219,7 +247,7 @@ final class PageStatusBarController: NSObject {
             )
         } else {
             view.layer.removeAllAnimations()
-            changes()
+            UIView.performWithoutAnimation(changes)
         }
     }
 
@@ -311,6 +339,7 @@ final class PageStatusBarView: UIView {
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true
         isOpaque = true
+        clipsToBounds = true
         backgroundColor = .systemBackground
         // Match modern chrome's lack of extra outlines/shadows (BottomToolbar,
         // PageZoomActionBar). Capsule radii/highlights belong to floating controls;
@@ -319,6 +348,7 @@ final class PageStatusBarView: UIView {
         layer.cornerRadius = 0
         layer.borderWidth = 0
         layer.shadowOpacity = 0
+        layer.allowsEdgeAntialiasing = false
     }
 
     required init?(coder: NSCoder) {

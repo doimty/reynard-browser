@@ -97,6 +97,7 @@ extension BrowserViewController: TabManagerDelegate {
             tab,
             pageBackgroundColor: sessionManager.pageBackgroundColor(for: tab.session)
         )
+        updatePageStatusBar(invalidateSample: true)
         addonCoordinator.handleTabSelectionChange(from: previousTab, to: tab)
         
         if isShowingFullscreenMedia,
@@ -196,6 +197,7 @@ extension BrowserViewController: TabManagerDelegate {
                 
                 if tab.state.loadingState.isLoading {
                     if tab.state.loadingState.progress == 0 {
+                        contentView.setPageBackgroundColor(sessionManager.pageBackgroundColor(for: tab.session))
                         updatePageStatusBar(invalidateSample: true)
                     }
                     contentView.updateLoadError(for: tab)
@@ -227,7 +229,7 @@ extension BrowserViewController: TabManagerDelegate {
             }
             
             contentView.setPageBackgroundColor(sessionManager.pageBackgroundColor(for: tab.session))
-            refreshPageStatusBarSample()
+            updatePageStatusBar(invalidateSample: true)
             
         case .firstContentfulPaint:
             if isSelectedTab {

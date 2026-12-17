@@ -55,6 +55,8 @@ final class TabSessionState {
     var displayedHistoryEntry: GeckoSessionHistoryIdentifier?
     var displayState: TabDisplayState = .committed
     var loadingState = TabLoadingState.idle
+    // Loading can continue long after first paint; it must not suspend top-color sampling.
+    var awaitsPageStatusBarPaint = false
     var loadError: WebRequestError?
     var isPlayingAudio = false
     var showsStartupHomepage = false

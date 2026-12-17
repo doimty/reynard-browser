@@ -48,6 +48,9 @@ final class TopToolbar: UIView {
         }
         let view = UIVisualEffectView(effect: effect)
         view.translatesAutoresizingMaskIntoConstraints = false
+        // Confine material to the toolbar; it must not blur the first page row.
+        view.clipsToBounds = true
+        view.layer.masksToBounds = true
         return view
     }()
     
@@ -142,6 +145,11 @@ final class TopToolbar: UIView {
     
     override func layoutSubviews() {
         super.layoutSubviews()
+        // The background may extend through the tab bar. Never extend into web content.
+        backgroundView.layer.shadowOpacity = 0
+        backgroundView.layer.cornerRadius = 0
+        backgroundView.layer.allowsEdgeAntialiasing = false
+        backgroundView.layer.masksToBounds = true
         updateStandardAddressBarLayout()
     }
     

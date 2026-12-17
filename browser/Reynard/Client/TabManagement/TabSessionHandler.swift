@@ -255,6 +255,7 @@ extension TabSessionHandler: ContentDelegate {
             return
         }
         
+        tab.state.awaitsPageStatusBarPaint = false
         tabManager.clearRestorationThumbnail(of: tab)
         tabManager.notifyUpdate(for: tab, reason: .firstContentfulPaint)
     }
@@ -513,6 +514,10 @@ extension TabSessionHandler: ProgressDelegate {
             load(url)
         }
         
+        // The session cache still belongs to the previous document at page start.
+        // Use the system canvas until Gecko supplies the new document's canvas.
+        sessionManager.resetPageBackgroundColor(for: session)
+        tab.state.awaitsPageStatusBarPaint = true
         tab.state.loadingState = .loading(progress: 0)
         tabManager.notifyUpdate(for: tab, reason: .loading)
     }
@@ -532,6 +537,7 @@ extension TabSessionHandler: ProgressDelegate {
             return
         }
         
+        tab.state.awaitsPageStatusBarPaint = false
         tab.state.loadingState = .idle
         tabManager.notifyUpdate(for: tab, reason: .loading)
     }

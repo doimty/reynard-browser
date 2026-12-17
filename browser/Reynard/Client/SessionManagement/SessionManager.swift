@@ -263,6 +263,10 @@ final class SessionManager {
     func setPageBackgroundColor(_ color: UIColor, for session: GeckoSession) {
         pageBackgroundColors[ObjectIdentifier(session)] = color
     }
+
+    func resetPageBackgroundColor(for session: GeckoSession) {
+        pageBackgroundColors.removeValue(forKey: ObjectIdentifier(session))
+    }
     
     // MARK: - Website Settings
     
