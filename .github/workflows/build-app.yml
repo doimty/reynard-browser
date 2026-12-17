@@ -1,6 +1,17 @@
 name: Build Reynard app
 
 on:
+  # Existing registered workflow provides a manual dispatcher on feature refs.
+  workflow_dispatch:
+    inputs:
+      gecko_run_id:
+        description: Successful app-only run exporting the completed Gecko bundle
+        required: true
+        type: string
+      gecko_artifact:
+        description: Gecko bundle artifact ID or exact name
+        required: true
+        type: string
   workflow_call:
     inputs:
       checkout_ref:
@@ -15,9 +26,19 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  app-only:
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    uses: ./.github/workflows/build-app-only.yml
+    with:
+      gecko_run_id: ${{ inputs.gecko_run_id }}
+      gecko_artifact: ${{ inputs.gecko_artifact }}
+      variant: standard
+
   app:
+    if: ${{ github.event_name != 'workflow_dispatch' }}
     name: Archive and package Reynard
     runs-on: xcode-27
     timeout-minutes: 180
