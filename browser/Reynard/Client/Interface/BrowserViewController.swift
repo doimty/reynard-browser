@@ -427,10 +427,7 @@ final class BrowserViewController: UIViewController {
             pageStatusBar.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             pageStatusBar.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             pageStatusBar.view.topAnchor.constraint(equalTo: view.topAnchor),
-            pageStatusBar.view.bottomAnchor.constraint(
-                equalTo: view.safeAreaLayoutGuide.topAnchor,
-                constant: PageStatusBarView.fadeHeight
-            ),
+            pageStatusBar.view.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             browserChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             browserChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             browserChrome.topAnchor.constraint(equalTo: view.topAnchor),
