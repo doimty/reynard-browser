@@ -61,6 +61,10 @@ final class ContentView: UIView {
     private var contentBottomInset: CGFloat = 0
     private var webContentBottomOffset: CGFloat = 0
     private var focusedInputOffset: CGFloat = 0
+    private var keyboardViewportInset: CGFloat = 0
+    private var focusedInputKeyboardFrame: CGRect?
+    private var focusedInputKeyboardBottomInset: CGFloat = 0
+    private var isUpdatingKeyboardViewport = false
     private var transitionTransform: CGAffineTransform = .identity
     private var keyboardLayoutTask: Task<Void, Never>?
     
@@ -237,6 +241,7 @@ final class ContentView: UIView {
         self.webContentBottomOffset = webContentBottomOffset
         updateContentBottomInset()
         superview?.layoutIfNeeded()
+        refreshKeyboardViewport()
     }
     
     func applyToolbarOffsets(
@@ -260,6 +265,7 @@ final class ContentView: UIView {
         self.contentBottomOffset = contentBottomOffset
         contentBottomInset = scrollBottomInset
         updateToolbarLayout(anchor: anchorsBottom ? .bottom : anchor)
+        refreshKeyboardViewport()
     }
     
     func configureLayout(
@@ -360,7 +366,7 @@ final class ContentView: UIView {
     
     private func updateContentBottomInset() {
         let constraintOffset = layoutState.mode == .standard ? 0 : focusedInputOffset
-        webContentBottomConstraint?.constant = webContentBottomOffset - constraintOffset
+        webContentBottomConstraint?.constant = webContentBottomOffset - constraintOffset - keyboardViewportInset
     }
     
     private var focusedInputTransform: CGAffineTransform {
@@ -375,6 +381,25 @@ final class ContentView: UIView {
     }
     
     // MARK: - Focused Input Relocation
+
+    private var viewportInsets: UIEdgeInsets {
+        UIEdgeInsets(
+            top: max(0, contentTopInset - toolbarTopOffset),
+            left: 0,
+            bottom: max(0, dynamicToolbarMaxHeight - contentTopInset + contentBottomOffset),
+            right: 0
+        )
+    }
+
+    private func refreshKeyboardViewport() {
+        guard !isUpdatingKeyboardViewport, let focusedInputKeyboardFrame else { return }
+        updateFocusedInputRelocation(
+            above: focusedInputKeyboardFrame,
+            bottomInset: focusedInputKeyboardBottomInset,
+            animationDuration: 0,
+            animationOptions: []
+        )
+    }
     
     func updateFocusedInputRelocation(
         above keyboardFrame: CGRect?,
@@ -389,6 +414,28 @@ final class ContentView: UIView {
             )
             return
         }
+
+        focusedInputKeyboardFrame = keyboardFrame
+        focusedInputKeyboardBottomInset = bottomInset
+        isUpdatingKeyboardViewport = true
+        defer { isUpdatingKeyboardViewport = false }
+        superview?.layoutIfNeeded()
+        if layoutState.mode == .standard, let engineView = session.engineView {
+            let engineFrame = engineView.convert(engineView.bounds, to: self)
+            let keyboardTop = keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
+            // Resize Gecko itself so a fixed composer's controls share the editor's
+            // visible viewport, even when DOM metrics select only the text area.
+            let nextInset = calculateKeyboardViewportInset(
+                engineBottom: engineFrame.maxY,
+                toolbarBottomInset: viewportInsets.bottom,
+                keyboardTop: keyboardTop
+            )
+            guard abs(nextInset - keyboardViewportInset) > UX.focusedInputOffsetThreshold
+                    || keyboardLayoutTask == nil else { return }
+            keyboardViewportInset = nextInset
+            updateContentBottomInset()
+            superview?.layoutIfNeeded()
+        }
         
         keyboardLayoutTask?.cancel()
         keyboardLayoutTask = Task { @MainActor [weak self] in
@@ -397,24 +444,18 @@ final class ContentView: UIView {
             keyboardLayoutTask = nil
             guard session === self.session, isDisplaying(session: session) else { return }
             guard let metrics, let engineView = session.engineView else {
-                resetFocusedInputRelocation(
-                    animationDuration: animationDuration,
-                    animationOptions: animationOptions
-                )
+                focusedInputOffset = 0
+                updateLayoutOffsets()
+                animateLayout(duration: animationDuration, options: animationOptions)
                 return
             }
             
             superview?.layoutIfNeeded()
             let engineFrame = engineView.convert(engineView.bounds, to: self)
-            let viewportFrame = engineFrame.inset(by: UIEdgeInsets(
-                top: max(0, contentTopInset - toolbarTopOffset),
-                left: 0,
-                bottom: max(0, dynamicToolbarMaxHeight - contentTopInset + contentBottomOffset),
-                right: 0
-            ))
+            let viewportFrame = engineFrame.inset(by: viewportInsets)
             let newOffset = calculateFocusedInputOffset(
                 focusedInputBottom: viewportFrame.minY + viewportFrame.height * metrics.bottomRatio,
-                webContentBottom: viewportFrame.maxY,
+                webContentBottom: viewportFrame.maxY + keyboardViewportInset,
                 caretTop: metrics.caretTop.map { engineFrame.minY + $0 },
                 keyboardTop: keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
             )
@@ -426,6 +467,15 @@ final class ContentView: UIView {
             updateLayoutOffsets()
             animateLayout(duration: animationDuration, options: animationOptions)
         }
+    }
+
+    private func calculateKeyboardViewportInset(
+        engineBottom: CGFloat,
+        toolbarBottomInset: CGFloat,
+        keyboardTop: CGFloat
+    ) -> CGFloat {
+        let unobscuredBottom = engineBottom + keyboardViewportInset - toolbarBottomInset
+        return max(0, unobscuredBottom - keyboardTop + UX.focusedInputBottomClearance)
     }
     
     private func calculateFocusedInputOffset(
@@ -447,9 +497,12 @@ final class ContentView: UIView {
     ) {
         keyboardLayoutTask?.cancel()
         keyboardLayoutTask = nil
-        guard focusedInputOffset != 0 else { return }
+        focusedInputKeyboardFrame = nil
+        focusedInputKeyboardBottomInset = 0
+        guard focusedInputOffset != 0 || keyboardViewportInset != 0 else { return }
         
         focusedInputOffset = 0
+        keyboardViewportInset = 0
         updateLayoutOffsets()
         animateLayout(duration: animationDuration, options: animationOptions)
     }

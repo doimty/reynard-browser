@@ -93,7 +93,7 @@ jobs:
     # and stages 2/3 are skipped (no checkpoint); !failure()/!cancelled()
     # still stop it after a real failure or cancellation.
     if: ${{ always() && !cancelled() && !failure() }}
-    uses: ./.github/workflows/build-app.yml
+    uses: ./.github/workflows/build-app-only.yml
     with:
       checkout_ref: ${{ inputs.checkout_ref || github.sha }}
       # On a push trigger there are no workflow_call inputs, so
