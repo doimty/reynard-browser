@@ -14,6 +14,10 @@ on:
         description: Successful branch build to publish without rebuilding (optional)
         default: ''
         type: string
+      verified_commit:
+        description: Commit of the verified packages when repairing publication tooling
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -90,7 +94,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag }}
       VERIFIED_RUN_ID: ${{ inputs.verified_run_id }}
-      EXPECTED_COMMIT: ${{ github.sha }}
+      EXPECTED_COMMIT: ${{ inputs.verified_commit || github.sha }}
     steps:
       - name: Check out release sources
         uses: actions/checkout@v4

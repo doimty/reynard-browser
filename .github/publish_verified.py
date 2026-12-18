@@ -7,6 +7,8 @@ import plistlib
 import re
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 import zipfile
 
 
@@ -28,11 +30,21 @@ def gh(*args):
 
 
 def api(path):
-    return json.loads(gh("api", f"repos/{REPO}/{path}"))
+    return json.loads(gh("api", f"repos/{REPO}" + (f"/{path}" if path else "")))
 
 
 def check_run():
     require(RUN.isdecimal(), "Build run ID must be numeric")
+    require(re.fullmatch(r"[0-9a-f]{40}", COMMIT), "Expected a full build commit")
+    publication_commit = os.environ.get("GITHUB_SHA", COMMIT)
+    if publication_commit != COMMIT:
+        comparison = api(f"compare/{COMMIT}...{publication_commit}")
+        require(comparison["status"] == "ahead" and comparison["behind_by"] == 0,
+                "Publication repair must descend from the build commit")
+        files = comparison["files"]
+        require(files and all(f["filename"] in {
+            ".github/publish_verified.py", ".github/workflows/build-release.yml"
+        } for f in files), "Publication repair changed application or engine sources")
     version = re.search(
         r"^CURRENT_VERSION = (.+)$",
         Path("browser/Configuration/Reynard.xcconfig").read_text(),
@@ -118,25 +130,47 @@ def check_packages():
 
 def publish():
     check_packages()
-    previous = subprocess.run(["gh", "release", "view", TAG, "--repo", REPO, "--json", "isDraft,targetCommitish"], capture_output=True, text=True)
-    if previous.returncode == 0:
-        release = api(f"releases/tags/{TAG}")
-        require(release["draft"], "Refusing to overwrite an already published release")
-        tag = api(f"git/ref/tags/{TAG}")["object"]
-        require(tag["type"] == "commit" and tag["sha"] == COMMIT, "Existing tag targets a different commit")
-    else:
-        # Prove the API is reachable before interpreting release-view failure as absence.
-        require(api("")["full_name"] == REPO, "Repository unavailable")
-        require("404" in previous.stderr or "release not found" in previous.stderr.lower(), "Cannot determine whether the release already exists")
-        gh("release", "create", TAG, "--repo", REPO, "--target", COMMIT, "--draft", "--title", f"Reynard {TAG}", "--notes-file", str(DIST / "release-notes.zh-CN.md"))
-    gh("release", "upload", TAG, "--repo", REPO, "--clobber", *(str(DIST / name) for name in (*PACKAGES, "SHA256SUMS", "verification.json")))
-    release = api(f"releases/tags/{TAG}")
+    matches = [r for r in api("releases?per_page=100") if r["tag_name"] == TAG]
+    require(matches, "Prepare the verified release tag and draft before publication")
+    published = [r for r in matches if not r["draft"]]
+    require(len(published) <= 1, "Ambiguous published release")
+    release = published[0] if published else min(matches, key=lambda r: r["id"])
+    require(release["target_commitish"] == COMMIT, "Release targets a different commit")
+    tag = api(f"git/ref/tags/{TAG}")["object"]
+    require(tag["type"] == "commit" and tag["sha"] == COMMIT, "Existing tag targets a different commit")
+    release_path = f"releases/{release['id']}"
+    if release["draft"]:
+        for name in (*PACKAGES, "SHA256SUMS", "verification.json"):
+            data = (DIST / name).read_bytes()
+            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+            assets = [a for a in release["assets"] if a["name"] == name]
+            require(len(assets) <= 1, f"Ambiguous release asset: {name}")
+            if assets and assets[0].get("digest") == digest and assets[0]["size"] == len(data):
+                continue
+            if assets:
+                gh("api", "--method", "DELETE", f"repos/{REPO}/releases/assets/{assets[0]['id']}")
+            upload_url = release["upload_url"].split("{")[0]
+            require(urllib.parse.urlsplit(upload_url).hostname == "uploads.github.com", "Unexpected upload host")
+            request = urllib.request.Request(
+                upload_url + "?" + urllib.parse.urlencode({"name": name}), data=data, method="POST",
+                headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                         "Content-Type": "application/octet-stream", "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2022-11-28"},
+            )
+            with urllib.request.urlopen(request, timeout=300) as response:
+                asset = json.load(response)
+            require(asset["size"] == len(data) and asset.get("digest") == digest,
+                    f"Uploaded asset differs: {name}")
+            print(f"Uploaded and verified {name}", flush=True)
+        release = api(release_path)
     manifest = json.loads((DIST / "verification.json").read_text())["packages"]
     for name, expected in manifest.items():
         matches = [a for a in release["assets"] if a["name"] == name and a["state"] == "uploaded"]
         require(len(matches) == 1, f"Release asset missing: {name}")
         require(matches[0]["size"] == expected["bytes"] and matches[0].get("digest") == "sha256:" + expected["sha256"], f"Release asset digest mismatch: {name}")
-    gh("release", "edit", TAG, "--repo", REPO, "--draft=false", "--latest", "--notes-file", str(DIST / "release-notes.zh-CN.md"))
+    if release["draft"]:
+        gh("api", "--method", "PATCH", f"repos/{REPO}/{release_path}",
+           "-F", "draft=false", "-f", "make_latest=true", "-f", "body=" + (DIST / "release-notes.zh-CN.md").read_text())
     print(f"Published {TAG} with verified packages from full build {RUN}")
 
 
