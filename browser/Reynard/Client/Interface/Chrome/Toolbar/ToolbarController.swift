@@ -395,15 +395,8 @@ final class ToolbarController: NSObject, UIGestureRecognizerDelegate {
 
         switch reason {
         case .inputRelocation:
-            // A focused-input measurement must not race the independent toolbar spring.
-            minimizer.cancelTracking()
-            if usesMinimizer {
-                setMinimized(isMinimized, animated: false)
-            } else {
-                animator.endScrolling()
-                updateAnimatorGeometry()
-                animator.attemptTransition(to: .expanded, animated: false)
-            }
+            // Lock scrolling without changing the current or manually collapsed toolbar state.
+            break
         case .navigationGesture:
             animatorStateBeforeNavigationGesture = animator.state
         case .tabOverview:
