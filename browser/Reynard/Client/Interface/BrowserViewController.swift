@@ -912,6 +912,12 @@ final class BrowserViewController: UIViewController {
         )
         NotificationCenter.default.addObserver(
             self,
+            selector: #selector(keyboardFrameWillChange(_:)),
+            name: UIResponder.keyboardDidChangeFrameNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
             selector: #selector(keyboardWillHide(_:)),
             name: UIResponder.keyboardWillHideNotification,
             object: nil
@@ -1116,7 +1122,8 @@ final class BrowserViewController: UIViewController {
         }
         
         let keyboardFrame = view.convert(frameValue.cgRectValue, from: screen.coordinateSpace)
-        let keyboardOverlap = max(0, view.bounds.maxY - keyboardFrame.minY)
+        let intersection = view.bounds.intersection(keyboardFrame)
+        let keyboardOverlap = intersection.isNull ? 0 : intersection.height
         let keyboardInset = max(0, keyboardOverlap - view.safeAreaInsets.bottom)
         
         let spansWindow = view.bounds.width > 0
@@ -1135,13 +1142,23 @@ final class BrowserViewController: UIViewController {
         && !searchOverlayCoordinator.isFocused
         && !browserChrome.isShowingFindInPage
         && !isPresentingOverContent
+
+        if shouldRelocateInput {
+            toolbarController.lock(for: .inputRelocation)
+        } else {
+            toolbarController.unlock(for: .inputRelocation)
+        }
+        browserChrome.setPageKeyboardVisible(shouldRelocateInput)
         
         let shouldDockActionBar = shouldAdjustForKeyboard && browserChrome.isShowingFindInPage
         let shouldDockAddressBar = shouldAdjustForKeyboard
         && browserLayout.chromeMode == .phone
         && searchOverlayCoordinator.isFocused
         
-        let animation = keyboardAnimation(from: notification)
+        // Recheck after the keyboard and Gecko viewport have reached their final geometry.
+        let animation = notification.name == UIResponder.keyboardDidChangeFrameNotification
+        ? KeyboardAnimation(duration: 0, curve: [])
+        : keyboardAnimation(from: notification)
         browserChrome.dockActionBar(offset: shouldDockActionBar ? -keyboardOverlap : 0)
         browserChrome.dockAddressBar(offset: shouldDockAddressBar ? -keyboardInset : 0)
         animateLayout(animation)
@@ -1155,6 +1172,8 @@ final class BrowserViewController: UIViewController {
     }
     
     @objc private func keyboardWillHide(_ notification: Notification) {
+        toolbarController.unlock(for: .inputRelocation)
+        browserChrome.setPageKeyboardVisible(false)
         let animation = keyboardAnimation(from: notification)
         contentView.resetFocusedInputRelocation(
             animationDuration: animation.duration,

@@ -142,6 +142,7 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     private var state: State?
     private var toolbarCollapseProgress: CGFloat = 0
     private var isToolbarMinimized = false
+    private var isPageKeyboardVisible = false
     private var toolbarTextMinimizationProgress: CGFloat = 0
     private var toolbarSquishFactor: CGFloat = 1
     
@@ -296,6 +297,7 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
             state: bottomState,
             hidesButtons: state.search == .scrollingEmbeddedSuggestions
         )
+        updatePageKeyboardVisibility()
         addressBar.setDismissButtonVisible(
             state.search.showsAddressBarDismissButton && state.presentation == .browsing,
             animated: state.animatesChromeStateChanges
@@ -304,6 +306,20 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     
     func dockAddressBar(offset: CGFloat) {
         bottomToolbar.setAddressBarDockOffset(offset)
+    }
+
+    func setPageKeyboardVisible(_ visible: Bool) {
+        isPageKeyboardVisible = visible
+        if visible && !isShowingFindInPage {
+            dismissActionBar(animated: false)
+        }
+        updatePageKeyboardVisibility()
+        updateToolbarText()
+    }
+
+    private func updatePageKeyboardVisibility() {
+        // Keep layout anchors intact, but leave no toolbar backdrop above a page keyboard.
+        bottomToolbar.setPageKeyboardVisible(isPageKeyboardVisible && state?.mode == .phone)
     }
     
     func dockActionBar(offset: CGFloat) {
@@ -843,6 +859,7 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     private func updateToolbarTextTransition(textMinimizationProgress: CGFloat) {
         guard toolbarCollapseProgress > 0,
               let state,
+              !(isPageKeyboardVisible && state.mode == .phone),
               state.presentation == .browsing,
               state.search == .inactive,
               let presentation = addressBar.toolbarTextPresentation(in: self) else {

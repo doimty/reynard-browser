@@ -1,4 +1,4 @@
-"""Publish the exact packages from a successful full branch build."""
+"""Publish the exact packages from a successful branch build."""
 import hashlib
 import json
 import os
@@ -44,13 +44,13 @@ def check_run():
     run = api(f"actions/runs/{RUN}")
     require(run["status"] == "completed" and run["conclusion"] == "success", "Build did not succeed")
     require(run["head_sha"] == COMMIT, "Build commit differs from release workflow commit")
-    require(run["head_branch"] == "zh-hans/upstream-main" and run["event"] == "push", "Expected a full branch push build")
+    require(run["head_branch"] == "zh-hans/upstream-main" and run["event"] == "push", "Expected a branch push build")
     require(run["path"] == ".github/workflows/build.yml", "Expected Build Reynard workflow")
     artifacts = api(f"actions/runs/{RUN}/artifacts?per_page=100")["artifacts"]
     for name in PACKAGES:
         matches = [a for a in artifacts if a["name"] == name and not a["expired"]]
         require(len(matches) == 1, f"Missing or ambiguous artifact: {name}")
-    print(f"Verified successful full build {RUN} at {COMMIT}, version {TAG}")
+    print(f"Verified successful branch build {RUN} at {COMMIT}, version {TAG}")
 
 
 def check_packages():
@@ -94,14 +94,7 @@ def check_packages():
         manifest[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     (DIST / "verification.json").write_text(json.dumps({"result": "PASS", "commit": COMMIT, "run_id": RUN, "version": TAG, "zh_Hans": 551, "packages": manifest}, indent=2) + "\n")
     (DIST / "SHA256SUMS").write_text("".join(f"{value['sha256']}  {name}\n" for name, value in manifest.items()))
-    notes = f"""新功能与改进
-- 合入上游 3010c7e：标签概览出现后，甩动手势可继续自然滑行；概览滚动过程中也可直接点选标签。
-- 合入上游 d5aca4e（#611）：TXM 设备按 1 MiB 分块准备 JIT 内存，并行附加多个标签页的 JIT，预热连接以缩短等待。
-- 去掉键盘上方「完成」栏，保留文本输入、输入框避让及原有收键盘方式。
-
-本分支特性
-- 保留 120Hz 相关配置与内核补丁、551 条简体中文、未签名扩展支持及本分支更新源。
-- Firefox 内核为 162.0.1；版本采用上游版本加 fork 后缀：{TAG}。
+    notes = Path(f".github/release-notes/{TAG}.zh-CN.md").read_text().strip() + f"""
 
 安装方式
 - TrollStore 用户安装 Reynard-TrollStore.tipa。
@@ -109,7 +102,7 @@ def check_packages():
 
 构建与校验
 - 构建提交：{COMMIT}
-- 全量构建：https://github.com/{REPO}/actions/runs/{RUN}
+- 分支构建：https://github.com/{REPO}/actions/runs/{RUN}
 - 已校验版本、构建提交、非 Nightly、120Hz 标志与内核标记、551 条中文和未签名扩展配置。
 - 动画观感及设备实际帧率仍需真机使用验证。
 """
@@ -173,7 +166,7 @@ def publish():
            "-F", "draft=false", "-f", "make_latest=true", "-f", "body=" + (DIST / "release-notes.zh-CN.md").read_text())
     tag = api(f"git/ref/tags/{TAG}")["object"]
     require(tag["type"] == "commit" and tag["sha"] == COMMIT, "Published tag targets a different commit")
-    print(f"Published {TAG} with verified packages from full build {RUN}")
+    print(f"Published {TAG} with verified packages from branch build {RUN}")
 
 
 if __name__ == "__main__":

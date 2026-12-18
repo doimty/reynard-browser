@@ -98,6 +98,7 @@ final class BottomToolbar: UIView {
     private weak var addressBar: AddressBar?
     
     private var addressBarDockOffset: CGFloat = 0
+    private var isPageKeyboardVisible = false
     
     private func addressBarTopConstant(for dockOffset: CGFloat) -> CGFloat {
         let dockedAdjustment = dockOffset == 0 ? 0 : UX.addressBarDockedVerticalAdjustment
@@ -230,7 +231,23 @@ final class BottomToolbar: UIView {
         addressBarDockOffset = offset
         addressBarTopConstraint?.constant = addressBarTopConstant(for: offset)
         keyboardDockedBlurView.transform = CGAffineTransform(translationX: 0, y: offset)
-        keyboardDockedBlurView.isHidden = offset == 0
+        updateKeyboardVisibility()
+    }
+
+    func setPageKeyboardVisible(_ visible: Bool) {
+        isPageKeyboardVisible = visible
+        UIView.performWithoutAnimation {
+            self.updateKeyboardVisibility()
+        }
+    }
+
+    private func updateKeyboardVisibility() {
+        contentView.isHidden = isPageKeyboardVisible
+        backgroundView.isHidden = isPageKeyboardVisible
+        if #unavailable(iOS 26.0) {
+            backgroundTopBorderView.isHidden = isPageKeyboardVisible
+        }
+        keyboardDockedBlurView.isHidden = isPageKeyboardVisible || addressBarDockOffset == 0
     }
     
     func setContentAlpha(_ alpha: CGFloat) {

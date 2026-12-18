@@ -12,9 +12,14 @@ on:
       variant:
         required: true
         type: string
+      gecko_run_id:
+        description: Compatible successful branch build whose completed Gecko cache is reused
+        default: ''
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   app:
@@ -69,11 +74,18 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/gecko-dist.tar
-          key: gecko-dist-${{ github.run_id }}-${{ inputs.variant }}
+          key: gecko-dist-${{ inputs.gecko_run_id || github.run_id }}-${{ inputs.variant }}
           fail-on-cache-miss: true
 
       - name: Extract Gecko dist
         run: tar -xpf "$RUNNER_TEMP/gecko-dist.tar"
+
+      - name: Verify reused engine against successful source package
+        if: ${{ inputs.gecko_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GECKO_SOURCE_RUN: ${{ inputs.gecko_run_id }}
+        run: python3 .github/workflows/scripts/reuse_gecko.py verify
 
       # ReynardPlus (unsigned add-ons): the AddonSettings patch must have
       # landed in the built module. Fail the build if either signature
@@ -138,3 +150,11 @@ jobs:
           path: dist/Reynard-Jailbroken.ipa
           if-no-files-found: error
           overwrite: true
+
+      - name: Upload Gecko reuse evidence
+        if: ${{ inputs.gecko_run_id != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gecko-reuse-evidence
+          path: ${{ runner.temp }}/gecko-reuse.json
+          if-no-files-found: error

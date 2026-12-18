@@ -13,6 +13,7 @@ final class ToolbarController: NSObject, UIGestureRecognizerDelegate {
         case addressBarTransition
         case addressBarEditing
         case navigationGesture
+        case inputRelocation
         case homepageOverlay
         case searchOverlay
         case tabOverview
@@ -393,6 +394,16 @@ final class ToolbarController: NSObject, UIGestureRecognizerDelegate {
         }
 
         switch reason {
+        case .inputRelocation:
+            // A focused-input measurement must not race the independent toolbar spring.
+            minimizer.cancelTracking()
+            if usesMinimizer {
+                setMinimized(isMinimized, animated: false)
+            } else {
+                animator.endScrolling()
+                updateAnimatorGeometry()
+                animator.attemptTransition(to: .expanded, animated: false)
+            }
         case .navigationGesture:
             animatorStateBeforeNavigationGesture = animator.state
         case .tabOverview:
@@ -465,15 +476,6 @@ final class ToolbarController: NSObject, UIGestureRecognizerDelegate {
 
     @objc private func keyboardWillShow(_ notification: Notification) {
         isKeyboardVisible = true
-        let minimizesForPageKeyboard =
-            contentView.isPageFirstResponder && usesMinimizer && !toolbarMinimizerUsesTopLayout
-        guard !expandsOnKeyboardHide, minimizesForPageKeyboard else {
-            return
-        }
-        expandsOnKeyboardHide = !isMinimized && !browserChrome.isShowingFindInPage
-        if !isMinimized {
-            setMinimized(true, animated: true)
-        }
     }
 
     @objc private func keyboardWillHide(_ notification: Notification) {

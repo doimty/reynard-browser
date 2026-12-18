@@ -317,6 +317,7 @@ final class ContentView: UIView {
         
         updateLayoutOffsets()
         transform = contentTransform
+        updateToolbarLayout(anchor: .none)
         updatePullToRefreshAvailability()
     }
     
@@ -456,6 +457,7 @@ final class ContentView: UIView {
     private func animateLayout(duration: TimeInterval, options: UIView.AnimationOptions) {
         guard duration > 0 else {
             transform = contentTransform
+            updateToolbarLayout(anchor: .none)
             superview?.layoutIfNeeded()
             return
         }
@@ -466,6 +468,8 @@ final class ContentView: UIView {
             options: [options, .beginFromCurrentState, .allowUserInteraction]
         ) {
             self.transform = self.contentTransform
+            // Gecko also uses this translation to undo safe-area movement for fixed layers.
+            self.updateToolbarLayout(anchor: .none)
             self.superview?.layoutIfNeeded()
         }
     }
