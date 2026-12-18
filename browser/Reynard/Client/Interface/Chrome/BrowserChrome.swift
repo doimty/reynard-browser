@@ -86,7 +86,6 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     var onFindInPage: ((_ query: String?, _ backwards: Bool) async -> (current: Int, total: Int)?)?
     var onClearFindInPage: (() -> Void)?
     var onFindInPageVisibilityChanged: ((Bool) -> Void)?
-    var onKeyboardDismissal: (() -> Void)?
     var onToolbarExpansionRequested: (() -> Void)?
     var onDragExclusionAreaChange: (() -> Void)?
     
@@ -336,10 +335,6 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     }
     
     // MARK: - Action Bar
-    
-    var isShowingKeyboardDismissal: Bool {
-        return actionBar.isShowingKeyboardDismissal
-    }
     
     func showActionBar(_ item: ActionBar.Item, animated: Bool) {
         guard state?.presentation == .browsing,
@@ -700,7 +695,6 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
         }
         actionBar.onClearFindInPage = { [weak self] in self?.onClearFindInPage?() }
         actionBar.onClose = { [weak self] in self?.dismissActionBar(animated: true) }
-        actionBar.onKeyboardDismissal = { [weak self] in self?.onKeyboardDismissal?() }
     }
     
     @objc private func expandToolbar() {

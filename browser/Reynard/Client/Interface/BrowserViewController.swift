@@ -664,10 +664,6 @@ final class BrowserViewController: UIViewController {
             }
         }
         
-        browserChrome.onKeyboardDismissal = { [weak self] in
-            self?.tabManager.selectedTab?.session.dismissSoftwareKeyboard()
-        }
-        
         browserChrome.onDragExclusionAreaChange = { [weak self] in
             self?._setNeedsUpdateOfMultitaskingDragExclusionRects()
         }
@@ -1140,14 +1136,7 @@ final class BrowserViewController: UIViewController {
         && !browserChrome.isShowingFindInPage
         && !isPresentingOverContent
         
-        if shouldRelocateInput && browserLayout.interfaceIdiom == .phone {
-            browserChrome.showActionBar(.keyboardDismissal, animated: false)
-        } else if browserChrome.isShowingKeyboardDismissal {
-            browserChrome.dismissActionBar(animated: false)
-        }
-        
-        let isShowingActionBar = browserChrome.isShowingFindInPage || browserChrome.isShowingKeyboardDismissal
-        let shouldDockActionBar = shouldAdjustForKeyboard && isShowingActionBar
+        let shouldDockActionBar = shouldAdjustForKeyboard && browserChrome.isShowingFindInPage
         let shouldDockAddressBar = shouldAdjustForKeyboard
         && browserLayout.chromeMode == .phone
         && searchOverlayCoordinator.isFocused
@@ -1159,17 +1148,13 @@ final class BrowserViewController: UIViewController {
         
         contentView.updateFocusedInputRelocation(
             above: shouldRelocateInput ? keyboardFrame : nil,
-            bottomInset: browserChrome.isShowingKeyboardDismissal ? ActionBarStyle.compact.height : 0,
+            bottomInset: 0,
             animationDuration: animation.duration,
             animationOptions: animation.curve
         )
     }
     
     @objc private func keyboardWillHide(_ notification: Notification) {
-        if browserChrome.isShowingKeyboardDismissal {
-            browserChrome.dismissActionBar(animated: false)
-        }
-        
         let animation = keyboardAnimation(from: notification)
         contentView.resetFocusedInputRelocation(
             animationDuration: animation.duration,
