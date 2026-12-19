@@ -98,6 +98,24 @@ def verify():
     require(any(j["conclusion"] == "success" and "Compile Gecko" in j["name"] for j in jobs), "No completed Gecko job")
     artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
     artifacts = [a for a in artifacts if a["name"] == "Reynard-TrollStore.tipa" and not a["expired"]]
+    if len(artifacts) != 1:
+        # The cache source run's package artifact may have been deleted
+        # (Actions storage cleanup) while its Gecko cache remains. Fall
+        # back to the newest successful branch build with identical engine
+        # inputs that still has its package; that package was itself
+        # verified against this cache when it was built, so comparing the
+        # cached runtime against it preserves the chain of trust.
+        runs = api("actions/workflows/build.yml/runs?event=push&status=success&branch=zh-hans%2Fupstream-main&per_page=30")
+        for candidate in runs["workflow_runs"]:
+            if candidate["id"] == int(run_id) or not same_inputs(candidate["head_sha"]):
+                continue
+            found = api(f"actions/runs/{candidate['id']}/artifacts?per_page=100")["artifacts"]
+            found = [a for a in found if a["name"] == "Reynard-TrollStore.tipa" and not a["expired"]]
+            if len(found) == 1:
+                print(f"Source package missing; verifying against build {candidate['id']} at {candidate['head_sha']}")
+                run = candidate
+                artifacts = found
+                break
     require(len(artifacts) == 1, "Missing source package")
     artifact = artifacts[0]
     raw = subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact['id']}/zip"])
