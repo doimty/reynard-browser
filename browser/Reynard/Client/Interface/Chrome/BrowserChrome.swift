@@ -308,18 +308,21 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
         bottomToolbar.setAddressBarDockOffset(offset)
     }
 
-    func setPageKeyboardVisible(_ visible: Bool) {
+    func setPageKeyboardVisible(_ visible: Bool, hideDelay: TimeInterval = 0) {
         isPageKeyboardVisible = visible
         if visible && !isShowingFindInPage {
             dismissActionBar(animated: false)
         }
-        updatePageKeyboardVisibility()
+        updatePageKeyboardVisibility(hideDelay: hideDelay)
         updateToolbarText()
     }
 
-    private func updatePageKeyboardVisibility() {
+    private func updatePageKeyboardVisibility(hideDelay: TimeInterval? = nil) {
         // Keep layout anchors intact, but leave no toolbar backdrop above a page keyboard.
-        bottomToolbar.setPageKeyboardVisible(isPageKeyboardVisible && state?.mode == .phone)
+        bottomToolbar.setPageKeyboardVisible(
+            isPageKeyboardVisible && state?.mode == .phone,
+            hideDelay: hideDelay
+        )
     }
     
     func dockActionBar(offset: CGFloat) {

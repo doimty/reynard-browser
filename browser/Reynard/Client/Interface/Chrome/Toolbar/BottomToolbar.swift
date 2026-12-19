@@ -99,6 +99,7 @@ final class BottomToolbar: UIView {
     
     private var addressBarDockOffset: CGFloat = 0
     private var isPageKeyboardVisible = false
+    private var keyboardBackdropHideWorkItem: DispatchWorkItem?
     
     private func addressBarTopConstant(for dockOffset: CGFloat) -> CGFloat {
         let dockedAdjustment = dockOffset == 0 ? 0 : UX.addressBarDockedVerticalAdjustment
@@ -234,20 +235,49 @@ final class BottomToolbar: UIView {
         updateKeyboardVisibility()
     }
 
-    func setPageKeyboardVisible(_ visible: Bool) {
+    func setPageKeyboardVisible(_ visible: Bool, hideDelay: TimeInterval? = 0) {
         isPageKeyboardVisible = visible
-        UIView.performWithoutAnimation {
-            self.updateKeyboardVisibility()
+        // A nil delay is a state refresh, not a keyboard event: keep any
+        // pending delayed hide instead of cancelling it into an early hide.
+        if visible, hideDelay == nil, keyboardBackdropHideWorkItem != nil {
+            return
         }
+        keyboardBackdropHideWorkItem?.cancel()
+        keyboardBackdropHideWorkItem = nil
+        // Hiding the backdrop the moment the keyboard starts sliding up
+        // exposed the page behind the toolbar for the whole animation
+        // (flash). The keyboard window covers the toolbar as it rises,
+        // so keep the backdrop until the animation ends, then hide it
+        // underneath the keyboard where nobody can see the change.
+        // Showing again stays immediate: the keyboard still covers the
+        // toolbar at willHide and reveals it as it slides down.
+        guard visible, let hideDelay, hideDelay > 0 else {
+            UIView.performWithoutAnimation {
+                self.updateKeyboardVisibility()
+            }
+            return
+        }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, isPageKeyboardVisible else { return }
+            keyboardBackdropHideWorkItem = nil
+            UIView.performWithoutAnimation {
+                self.updateKeyboardVisibility()
+            }
+        }
+        keyboardBackdropHideWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + hideDelay, execute: workItem)
     }
 
     private func updateKeyboardVisibility() {
-        contentView.isHidden = isPageKeyboardVisible
-        backgroundView.isHidden = isPageKeyboardVisible
+        // While a delayed backdrop hide is pending the keyboard is still
+        // sliding over the toolbar; other callers must not hide it early.
+        let backdropHidden = isPageKeyboardVisible && keyboardBackdropHideWorkItem == nil
+        contentView.isHidden = backdropHidden
+        backgroundView.isHidden = backdropHidden
         if #unavailable(iOS 26.0) {
-            backgroundTopBorderView.isHidden = isPageKeyboardVisible
+            backgroundTopBorderView.isHidden = backdropHidden
         }
-        keyboardDockedBlurView.isHidden = isPageKeyboardVisible || addressBarDockOffset == 0
+        keyboardDockedBlurView.isHidden = backdropHidden || addressBarDockOffset == 0
     }
     
     func setContentAlpha(_ alpha: CGFloat) {

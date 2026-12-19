@@ -439,9 +439,23 @@ final class ContentView: UIView {
                     || keyboardLayoutTask == nil else { return }
             keyboardViewportInset = nextInset
             updateContentBottomInset()
-            superview?.layoutIfNeeded()
+            // Animate the Gecko viewport shrink with the keyboard's own
+            // duration/curve so the page bottom tracks the keyboard top.
+            // Applying it instantly made the composer jump a full keyboard
+            // height in one frame and exposed the background behind the
+            // page while the keyboard was still sliding up (stiff + flash),
+            // which the old double relocation masked with its animated
+            // transform offset.
+            animateLayout(duration: animationDuration, options: animationOptions)
         }
         
+        // Metrics arrive asynchronously; animate over whatever is left of
+        // the keyboard animation so the offset lands when the keyboard
+        // does instead of starting a second full-length animation late.
+        let animationStart = CACurrentMediaTime()
+        let remainingDuration = {
+            max(0, animationDuration - (CACurrentMediaTime() - animationStart))
+        }
         keyboardLayoutTask?.cancel()
         keyboardLayoutTask = Task { @MainActor [weak self] in
             let metrics = await session.focusedInputMetrics()
@@ -451,7 +465,7 @@ final class ContentView: UIView {
             guard let metrics, let engineView = session.engineView else {
                 focusedInputOffset = 0
                 updateLayoutOffsets()
-                animateLayout(duration: animationDuration, options: animationOptions)
+                animateLayout(duration: remainingDuration(), options: animationOptions)
                 return
             }
             
@@ -470,7 +484,7 @@ final class ContentView: UIView {
             
             focusedInputOffset = newOffset
             updateLayoutOffsets()
-            animateLayout(duration: animationDuration, options: animationOptions)
+            animateLayout(duration: remainingDuration(), options: animationOptions)
         }
     }
 

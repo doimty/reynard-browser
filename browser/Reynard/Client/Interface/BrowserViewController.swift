@@ -1152,7 +1152,6 @@ final class BrowserViewController: UIViewController {
         } else {
             toolbarController.unlock(for: .inputRelocation)
         }
-        browserChrome.setPageKeyboardVisible(shouldRelocateInput)
         
         let shouldDockActionBar = shouldAdjustForKeyboard && browserChrome.isShowingFindInPage
         let shouldDockAddressBar = shouldAdjustForKeyboard
@@ -1163,6 +1162,10 @@ final class BrowserViewController: UIViewController {
         let animation = notification.name == UIResponder.keyboardDidChangeFrameNotification
         ? KeyboardAnimation(duration: 0, curve: [])
         : keyboardAnimation(from: notification)
+        browserChrome.setPageKeyboardVisible(
+            shouldRelocateInput,
+            hideDelay: animation.duration
+        )
         browserChrome.dockActionBar(offset: shouldDockActionBar ? -keyboardOverlap : 0)
         browserChrome.dockAddressBar(offset: shouldDockAddressBar ? -keyboardInset : 0)
         animateLayout(animation)
