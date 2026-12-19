@@ -460,7 +460,7 @@ final class ContentView: UIView {
             let viewportFrame = engineFrame.inset(by: viewportInsets)
             let newOffset = calculateFocusedInputOffset(
                 focusedInputBottom: viewportFrame.minY + viewportFrame.height * metrics.bottomRatio,
-                webContentBottom: viewportFrame.maxY + keyboardViewportInset,
+                webContentBottom: viewportFrame.maxY,
                 caretTop: metrics.caretTop.map { engineFrame.minY + $0 },
                 keyboardTop: keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
             )
