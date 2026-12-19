@@ -52,6 +52,18 @@ def build_versions(api_root: str, asset_name: str, releases: list[dict]) -> list
 				}
 			)
 
+	# The releases API order is not version order (0.25.0.9 was returned
+	# before 0.25.0.10), and plain string sorting puts ".9" after ".10".
+	# Sort numerically by version components, newest first, so OTA
+	# clients see the real latest version at versions[0].
+	def version_key(entry: dict) -> tuple:
+		parts = []
+		for part in entry["version"].lstrip("v").split("."):
+			digits = "".join(ch for ch in part if ch.isdigit())
+			parts.append(int(digits) if digits else 0)
+		return tuple(parts)
+
+	versions.sort(key=version_key, reverse=True)
 	return versions
 
 def main() -> None:
