@@ -107,7 +107,10 @@ def verify():
         # cached runtime against it preserves the chain of trust.
         runs = api("actions/workflows/build.yml/runs?event=push&status=success&branch=zh-hans%2Fupstream-main&per_page=30")
         for candidate in runs["workflow_runs"]:
-            if candidate["id"] == int(run_id) or not same_inputs(candidate["head_sha"]):
+            if candidate["id"] == int(run_id):
+                continue
+            subprocess.run(["git", "fetch", "--depth=1", "origin", candidate["head_sha"]], check=True)
+            if not same_inputs(candidate["head_sha"]):
                 continue
             found = api(f"actions/runs/{candidate['id']}/artifacts?per_page=100")["artifacts"]
             found = [a for a in found if a["name"] == "Reynard-TrollStore.tipa" and not a["expired"]]
