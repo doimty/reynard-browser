@@ -810,6 +810,10 @@ final class ContentView: UIView {
         overlayContentView.setController(viewController, for: page, in: parentViewController)
     }
     
+    func setOverlayControllerDisappeared(for page: OverlayContentView.Page) {
+        overlayContentView.setAppearance(false, for: page)
+    }
+    
     func layoutOverlayIfNeeded() {
         overlayContentView.layoutIfNeeded()
     }
