@@ -23,6 +23,9 @@ final class ContentView: UIView {
         static let phoneSearchFocusedBottomInset: CGFloat = 94
         static let focusedInputBottomClearance: CGFloat = 12
         static let focusedInputOffsetThreshold: CGFloat = 0.5
+        // Focused element this close to the page bottom is treated as part
+        // of a bottom-anchored composer (text area + button row).
+        static let focusedInputComposerProximity: CGFloat = 120
     }
     
     struct State: Equatable {
@@ -61,7 +64,12 @@ final class ContentView: UIView {
     private var contentBottomInset: CGFloat = 0
     private var webContentBottomOffset: CGFloat = 0
     private var focusedInputOffset: CGFloat = 0
+    private var focusedInputElementOffset: CGFloat = 0
+    // Full keyboard overlap: how far the page bottom must move up to sit
+    // above the keyboard. Applied as transform translation only (see
+    // updateFocusedInputRelocation), never as an engine resize.
     private var keyboardViewportInset: CGFloat = 0
+    private var keyboardOffsetTracksViewport = false
     private var focusedInputKeyboardFrame: CGRect?
     private var focusedInputKeyboardBottomInset: CGFloat = 0
     private var isUpdatingKeyboardViewport = false
@@ -371,7 +379,11 @@ final class ContentView: UIView {
     
     private func updateContentBottomInset() {
         let constraintOffset = layoutState.mode == .standard ? 0 : focusedInputOffset
-        webContentBottomConstraint?.constant = webContentBottomOffset - constraintOffset - keyboardViewportInset
+        // The keyboard overlap is handled by transform translation, not by
+        // shrinking this constraint: animating the engine view's height
+        // makes Gecko resize/reflow on every keyboard animation frame,
+        // which is what made the keyboard feel stiff.
+        webContentBottomConstraint?.constant = webContentBottomOffset - constraintOffset
     }
     
     private var focusedInputTransform: CGAffineTransform {
@@ -428,25 +440,30 @@ final class ContentView: UIView {
         if layoutState.mode == .standard, let engineView = session.engineView {
             let engineFrame = engineView.convert(engineView.bounds, to: self)
             let keyboardTop = keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
-            // Resize Gecko itself so a fixed composer's controls share the editor's
-            // visible viewport, even when DOM metrics select only the text area.
+            // How far the page bottom must move up to clear the keyboard.
+            // This used to shrink the Gecko viewport (bottom constraint),
+            // animated with the keyboard: the engine view's height then
+            // changed on every animation frame and Gecko reflowed/repainted
+            // per frame, so the page could not track the keyboard smoothly
+            // (stiff). Native app UI does not have this problem because
+            // UIKit layout is same-frame; a web page is laid out by Gecko
+            // asynchronously. Before 0.25.0.8 the page was only translated
+            // by transform, which Core Animation composites without any
+            // Gecko resize, and it tracked the keyboard. Keep that: store
+            // the overlap and let the metrics pass fold it into the
+            // transform offset for bottom-anchored composers.
             let nextInset = calculateKeyboardViewportInset(
                 engineBottom: engineFrame.maxY,
                 toolbarBottomInset: viewportInsets.bottom,
                 keyboardTop: keyboardTop
             )
-            guard abs(nextInset - keyboardViewportInset) > UX.focusedInputOffsetThreshold
-                    || keyboardLayoutTask == nil else { return }
+            let insetChanged = abs(nextInset - keyboardViewportInset) > UX.focusedInputOffsetThreshold
             keyboardViewportInset = nextInset
-            updateContentBottomInset()
-            // Animate the Gecko viewport shrink with the keyboard's own
-            // duration/curve so the page bottom tracks the keyboard top.
-            // Applying it instantly made the composer jump a full keyboard
-            // height in one frame and exposed the background behind the
-            // page while the keyboard was still sliding up (stiff + flash),
-            // which the old double relocation masked with its animated
-            // transform offset.
-            animateLayout(duration: animationDuration, options: animationOptions)
+            if insetChanged {
+                applyFocusedInputOffset()
+                animateLayout(duration: animationDuration, options: animationOptions)
+            }
+            guard insetChanged || keyboardLayoutTask == nil else { return }
         }
         
         // Metrics arrive asynchronously; animate over whatever is left of
@@ -463,27 +480,37 @@ final class ContentView: UIView {
             keyboardLayoutTask = nil
             guard session === self.session, isDisplaying(session: session) else { return }
             guard let metrics, let engineView = session.engineView else {
-                focusedInputOffset = 0
-                updateLayoutOffsets()
+                focusedInputElementOffset = 0
+                keyboardOffsetTracksViewport = false
+                applyFocusedInputOffset()
                 animateLayout(duration: remainingDuration(), options: animationOptions)
                 return
             }
-            
+
             superview?.layoutIfNeeded()
             let engineFrame = engineView.convert(engineView.bounds, to: self)
             let viewportFrame = engineFrame.inset(by: viewportInsets)
-            let newOffset = calculateFocusedInputOffset(
-                focusedInputBottom: viewportFrame.minY + viewportFrame.height * metrics.bottomRatio,
+            let focusedInputBottom = viewportFrame.minY + viewportFrame.height * metrics.bottomRatio
+            focusedInputElementOffset = calculateFocusedInputOffset(
+                focusedInputBottom: focusedInputBottom,
                 webContentBottom: viewportFrame.maxY,
                 caretTop: metrics.caretTop.map { engineFrame.minY + $0 },
                 keyboardTop: keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
             )
-            guard abs(newOffset - focusedInputOffset) > UX.focusedInputOffsetThreshold else {
+            // DOM metrics measure only the focused element. A fixed
+            // composer's button row sits below the text area, so when the
+            // element is near the page bottom, translate by the full
+            // keyboard overlap instead: the whole page bottom (composer
+            // included) lands above the keyboard, with no engine resize.
+            // This is what the viewport shrink achieved, minus the
+            // per-frame Gecko reflow.
+            keyboardOffsetTracksViewport =
+                viewportFrame.maxY - focusedInputBottom <= UX.focusedInputComposerProximity
+            let previousOffset = focusedInputOffset
+            applyFocusedInputOffset()
+            guard abs(focusedInputOffset - previousOffset) > UX.focusedInputOffsetThreshold else {
                 return
             }
-            
-            focusedInputOffset = newOffset
-            updateLayoutOffsets()
             animateLayout(duration: remainingDuration(), options: animationOptions)
         }
     }
@@ -493,7 +520,9 @@ final class ContentView: UIView {
         toolbarBottomInset: CGFloat,
         keyboardTop: CGFloat
     ) -> CGFloat {
-        let unobscuredBottom = engineBottom + keyboardViewportInset - toolbarBottomInset
+        // The engine is no longer shrunk, so its bottom is already the
+        // untranslated page bottom; do not add the inset back.
+        let unobscuredBottom = engineBottom - toolbarBottomInset
         return max(0, unobscuredBottom - keyboardTop + UX.focusedInputBottomClearance)
     }
     
@@ -510,6 +539,14 @@ final class ContentView: UIView {
         return min(elementOffset, maximumViewOffset, caretLimit ?? maximumViewOffset)
     }
     
+    private func applyFocusedInputOffset() {
+        focusedInputOffset = max(
+            focusedInputElementOffset,
+            keyboardOffsetTracksViewport ? keyboardViewportInset : 0
+        )
+        updateLayoutOffsets()
+    }
+
     func resetFocusedInputRelocation(
         animationDuration: TimeInterval = 0,
         animationOptions: UIView.AnimationOptions = []
@@ -519,9 +556,11 @@ final class ContentView: UIView {
         focusedInputKeyboardFrame = nil
         focusedInputKeyboardBottomInset = 0
         guard focusedInputOffset != 0 || keyboardViewportInset != 0 else { return }
-        
+
         focusedInputOffset = 0
+        focusedInputElementOffset = 0
         keyboardViewportInset = 0
+        keyboardOffsetTracksViewport = false
         updateLayoutOffsets()
         animateLayout(duration: animationDuration, options: animationOptions)
     }
