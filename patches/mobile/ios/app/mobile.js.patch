@@ -1,8 +1,8 @@
 diff --git a/mobile/ios/app/mobile.js b/mobile/ios/app/mobile.js
-index e835b1c33d86..df2ef4438bee 100644
+index e835b1c..fa1f9c1 100644
 --- a/mobile/ios/app/mobile.js
 +++ b/mobile/ios/app/mobile.js
-@@ -3,19 +3,120 @@
+@@ -3,19 +3,122 @@
  // License, v. 2.0. If a copy of the MPL was not distributed with this
  // file, You can obtain one at http://mozilla.org/MPL/2.0/.
  
@@ -45,7 +45,8 @@ index e835b1c33d86..df2ef4438bee 100644
 +pref("extensions.installDistroAddons", false);
 +
 +// Require language packs to be signed (bug 1454141)
-+pref("extensions.langpacks.signatures.required", true);
++// ReynardPlus (unsigned add-ons, default on): not required.
++pref("extensions.langpacks.signatures.required", false);
 +
 +// Enables some extra Extension System Logging (can reduce performance)
 +pref("extensions.logging.enabled", false);
@@ -97,7 +98,8 @@ index e835b1c33d86..df2ef4438bee 100644
 +pref("widget.non-native-theme.use-theme-accent", false);
 +
 +// Require extensions to be signed (bug 1244329)
-+pref("xpinstall.signatures.required", true);
++// ReynardPlus (unsigned add-ons, default on): not required.
++pref("xpinstall.signatures.required", false);
 +
 +pref("xpinstall.whitelist.add", "https://addons.mozilla.org");
 +pref("xpinstall.whitelist.fileRequest", false);

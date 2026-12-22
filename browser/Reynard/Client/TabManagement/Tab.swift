@@ -67,6 +67,14 @@ extension Tab {
         }
     }
     
+    var displayedHost: String? {
+        return url.flatMap { URL(string: $0)?.host }.map { URLUtils.strippedHostString(from: $0) }
+    }
+    
+    var highLevelDomain: String? {
+        return url.flatMap { URL(string: $0)?.host }.flatMap { URLUtils.highLevelDomain(fromHost: $0) }
+    }
+    
     var shareableURL: URL? {
         guard let value = url?.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty,
@@ -77,6 +85,24 @@ extension Tab {
             return nil
         }
         return url
+    }
+    
+    var isBlank: Bool {
+        if case let .pending(value) = state.displayState {
+            return URLUtils.isBlankURL(value)
+        }
+        
+        return URLUtils.isBlankURL(url)
+    }
+    
+    var showsHomepage: Bool {
+        let showsHomepageForBlankTabs = Prefs.NewTabSettings.newTabDisplayOption == .homepage
+        guard state.loadError == nil,
+              showsHomepageForBlankTabs || state.showsStartupHomepage else {
+            return false
+        }
+        
+        return isBlank
     }
     
     var displayedSessionState: GeckoSessionState? {
@@ -96,6 +122,18 @@ extension Tab {
         return NavigationPreviewImages(
             backImage: navigationHistoryStore.thumbnail(for: sessionState.backHistory.first?.identifier, in: id),
             forwardImage: navigationHistoryStore.thumbnail(for: sessionState.forwardHistory.first?.identifier, in: id)
+        )
+    }
+    
+    var navigationToolbarRequirements: (back: Bool, forward: Bool) {
+        guard let sessionState = displayedSessionState else {
+            return (false, false)
+        }
+        
+        let navigationHistoryStore = NavigationHistoryStore.shared
+        return (
+            navigationHistoryStore.requiresToolbar(for: sessionState.backHistory.first?.identifier, in: id),
+            navigationHistoryStore.requiresToolbar(for: sessionState.forwardHistory.first?.identifier, in: id)
         )
     }
 }

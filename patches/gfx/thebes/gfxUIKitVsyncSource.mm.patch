@@ -1,9 +1,9 @@
 diff --git a/gfx/thebes/gfxUIKitVsyncSource.mm b/gfx/thebes/gfxUIKitVsyncSource.mm
 new file mode 100644
-index 000000000000..44917704b733
+index 0000000..afa0ec4
 --- /dev/null
 +++ b/gfx/thebes/gfxUIKitVsyncSource.mm
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,486 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -21,12 +21,16 @@ index 000000000000..44917704b733
 +#include "nsDebug.h"
 +#include "nsObjCExceptions.h"
 +#include "nsThreadUtils.h"
++#include "nsXULAppAPI.h"
 +
 +#import <QuartzCore/CADisplayLink.h>
 +#import <QuartzCore/CAFrameRateRange.h>
-+#import <UIKit/UIScreen.h>
++#import <UIKit/UIKit.h>
++
++#include <os/log.h>
 +
 +#include <mach/mach_time.h>
++#include <objc/message.h>
 +#include <algorithm>
 +#include <cmath>
 +
@@ -56,6 +60,130 @@ index 000000000000..44917704b733
 +static NSInteger MaxFPS(UIScreen* aScreen) {
 +  return std::max(static_cast<NSInteger>([aScreen maximumFramesPerSecond]),
 +                  kMinFPS);
++}
++
++// Reynard 120Hz (ReynardPlus port): ask the system for high-frame-rate
++// treatment (reason 1) through both private CADisplayLink setters. Each is
++// checked with respondsToSelector first; a missing selector is skipped.
++// The reason alone does not raise the rate; it accompanies the 120Hz range.
++static void SetDisplayLinkHighFrameRateReason(CADisplayLink* aDisplayLink) {
++  if (!aDisplayLink) {
++    return;
++  }
++  @try {
++    SEL single = NSSelectorFromString(@"setHighFrameRateReason:");
++    SEL multi = NSSelectorFromString(@"setHighFrameRateReasons:count:");
++    if ([aDisplayLink respondsToSelector:single]) {
++      ((void (*)(id, SEL, unsigned int))objc_msgSend)(aDisplayLink, single,
++                                                      1U);
++    }
++    if ([aDisplayLink respondsToSelector:multi]) {
++      unsigned int reasons[1] = {1U};
++      ((void (*)(id, SEL, const unsigned int*, NSUInteger))objc_msgSend)(
++          aDisplayLink, multi, reasons, (NSUInteger)1);
++    }
++  } @catch (NSException* e) {
++  }
++}
++
++// Reynard 120Hz: main-app 120Hz pulse. Since upstream a48d085e the page is
++// drawn by the GPU process into a hosted CAContext; the main app no longer
++// commits content every frame, and its 120Hz display link alone no longer
++// keeps ProMotion at 120. While Gecko needs vsync, run an invisible
++// 1x1-point animation in the main app with a 120Hz frame-rate range so the
++// foreground app itself asks the main display for 120Hz.
++// `defaults write <app bundle id> R120DisableHostPulse -bool YES` turns it
++// off for A/B testing.
++static os_log_t R120VsyncLog() {
++  static os_log_t log = os_log_create("com.reynard.r120", "fps");
++  return log;
++}
++
++static CALayer* sR120PulseLayer = nil;
++static bool sR120PulseWanted = false;  // main thread only
++static NSString* const kR120PulseKey = @"reynard.r120.pulse";
++
++static void SetHostPulseActive(bool aActive) {
++  MOZ_ASSERT(NS_IsMainThread());
++  // Main app only: the GPU process (an app extension) has no UIApplication.
++  if (!XRE_IsParentProcess()) {
++    return;
++  }
++  if (@available(iOS 15.0, *)) {
++  } else {
++    return;
++  }
++  if ([[NSUserDefaults standardUserDefaults]
++          boolForKey:@"R120DisableHostPulse"]) {
++    return;
++  }
++
++  sR120PulseWanted = aActive;
++  @try {
++    if (!aActive) {
++      [sR120PulseLayer removeAnimationForKey:kR120PulseKey];
++      return;
++    }
++
++    UIWindow* window = nil;
++    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
++      if (![scene isKindOfClass:[UIWindowScene class]]) {
++        continue;
++      }
++      for (UIWindow* candidate in ((UIWindowScene*)scene).windows) {
++        if (candidate.isKeyWindow) {
++          window = candidate;
++          break;
++        }
++      }
++      if (window) {
++        break;
++      }
++    }
++    if (!window) {
++      // Vsync can start before the first window is key: retry shortly while
++      // vsync is still wanted.
++      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
++                     dispatch_get_main_queue(), ^{
++                       if (sR120PulseWanted) {
++                         SetHostPulseActive(true);
++                       }
++                     });
++      return;
++    }
++
++    if (!sR120PulseLayer) {
++      sR120PulseLayer = [[CALayer layer] retain];
++      sR120PulseLayer.frame = CGRectMake(0, 0, 1, 1);
++      sR120PulseLayer.backgroundColor = UIColor.blackColor.CGColor;
++      sR120PulseLayer.opacity = 0.011;
++      sR120PulseLayer.zPosition = -1;
++    }
++    if (sR120PulseLayer.superlayer != window.layer) {
++      [sR120PulseLayer removeFromSuperlayer];
++      [window.layer insertSublayer:sR120PulseLayer atIndex:0];
++    }
++    if ([sR120PulseLayer animationForKey:kR120PulseKey]) {
++      return;
++    }
++
++    CABasicAnimation* pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
++    pulse.fromValue = @0.010;
++    pulse.toValue = @0.012;
++    pulse.duration = 1.0;
++    pulse.autoreverses = YES;
++    pulse.repeatCount = HUGE_VALF;
++    pulse.removedOnCompletion = NO;
++    if (@available(iOS 15.0, *)) {
++      pulse.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
++    }
++    SEL reasonSel = NSSelectorFromString(@"setHighFrameRateReason:");
++    if ([pulse respondsToSelector:reasonSel]) {
++      ((void (*)(id, SEL, unsigned int))objc_msgSend)(pulse, reasonSel, 1U);
++    }
++    [sR120PulseLayer addAnimation:pulse forKey:kR120PulseKey];
++  } @catch (NSException* e) {
++  }
 +}
 +
 +static TimeStamp TimeStampFromCASeconds(CFTimeInterval aSeconds) {
@@ -102,6 +230,8 @@ index 000000000000..44917704b733
 +
 +    mDisplayLink = [displayLink retain];
 +    ConfigureFrameRate();
++    mRateWindowStart = TimeStamp();
++    mRateFrames = 0;
 +
 +    {
 +      MonitorAutoLock lock(mThreadMonitor);
@@ -115,10 +245,14 @@ index 000000000000..44917704b733
 +    [mThread setName:@"UIKitVsyncThread"];
 +    [mThread start];
 +
-+    MonitorAutoLock lock(mThreadMonitor);
-+    while (!mThreadReady && !mThreadFinished) {
-+      lock.Wait();
++    {
++      MonitorAutoLock lock(mThreadMonitor);
++      while (!mThreadReady && !mThreadFinished) {
++        lock.Wait();
++      }
 +    }
++
++    SetHostPulseActive(true);
 +
 +    NS_OBJC_END_TRY_IGNORE_BLOCK;
 +  }
@@ -130,6 +264,8 @@ index 000000000000..44917704b733
 +    }
 +
 +    NS_OBJC_BEGIN_TRY_IGNORE_BLOCK;
++
++    SetHostPulseActive(false);
 +
 +    if (mThread && ![mThread isFinished]) {
 +      [mTarget performSelector:@selector(stopDisplayLinkThread:)
@@ -189,6 +325,7 @@ index 000000000000..44917704b733
 +    TimeStamp now = TimeStamp::Now();
 +
 +    UpdateVsyncRateFromDisplayLink(aDisplayLink);
++    LogMeasuredRate(now);
 +
 +    if (vsyncTime > now) {
 +      vsyncTime = now;
@@ -231,18 +368,44 @@ index 000000000000..44917704b733
 +  }
 +
 + private:
++  // Display-link thread only.
++  void LogMeasuredRate(const TimeStamp& aNow) {
++    if (mRateWindowStart.IsNull() ||
++        (aNow - mRateLast).ToSeconds() > 0.25) {
++      mRateWindowStart = aNow;
++      mRateLast = aNow;
++      mRateFrames = 0;
++      return;
++    }
++    mRateLast = aNow;
++    ++mRateFrames;
++    double secs = (aNow - mRateWindowStart).ToSeconds();
++    if (secs >= 2.0) {
++      os_log(R120VsyncLog(), "r120 main-vsync %.1f fps", mRateFrames / secs);
++      mRateWindowStart = aNow;
++      mRateFrames = 0;
++    }
++  }
++
 +  void ConfigureFrameRate() {
 +    UIScreen* screen = [UIScreen mainScreen];
 +    SetVsyncRateForScreen(screen);
 +
 +    mMaxFPS = MaxFPS(screen);
 +
++    // Reynard 120Hz (ReynardPlus port): pin Gecko's vsync link at 120Hz.
++    // The range minimum is pinned at 120 too: with a lower minimum the
++    // system may pick a lower rate. iOS 13/14 have no frame-rate-range API,
++    // so they fall back to preferredFramesPerSecond. On a 60Hz display the
++    // system clamps the request to the display's maximum.
++    // MaxFPS/SetVsyncRateForScreen are intentionally unchanged: they drive
++    // the compositor vsync-rate timing and already yield 120 on ProMotion.
 +    if (@available(iOS 15.0, *)) {
-+      mDisplayLink.preferredFrameRateRange =
-+          CAFrameRateRangeMake(kMinFPS, mMaxFPS, mMaxFPS);
++      mDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
 +    } else {
-+      mDisplayLink.preferredFramesPerSecond = mMaxFPS;
++      mDisplayLink.preferredFramesPerSecond = 120;
 +    }
++    SetDisplayLinkHighFrameRateReason(mDisplayLink);
 +  }
 +
 +  void SetVsyncRateForScreen(UIScreen* aScreen) {
@@ -286,6 +449,9 @@ index 000000000000..44917704b733
 +  bool mThreadFinished = true;
 +  NSInteger mMaxFPS = kMinFPS;
 +  DataMutex<TimeDuration> mVsyncRate;
++  TimeStamp mRateWindowStart;
++  TimeStamp mRateLast;
++  uint32_t mRateFrames = 0;
 +};
 +
 +already_AddRefed<VsyncSource> CreateUIKitVsyncSource() {

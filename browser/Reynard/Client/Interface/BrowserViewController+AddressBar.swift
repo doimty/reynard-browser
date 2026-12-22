@@ -72,10 +72,9 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
         let selectedTab = tabManager.selectedTab
         return AddressBarMenu.AudioState(
             playingTabs: playingTabs.map { tab in
-                let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                return AddressBarMenu.AudioTabItem(
+                AddressBarMenu.AudioTabItem(
                     id: tab.id,
-                    title: title.isEmpty ? tab.url ?? NSLocalizedString("Untitled", comment: "") : title,
+                    title: URLUtils.titleDisplayString(for: tab.title, url: tab.url),
                     favicon: tab.favicon,
                     isMuted: tab.isMuted
                 )
@@ -212,6 +211,10 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
         return searchOverlayCoordinator.isFocused
     }
     
+    var isToolbarMinimized: Bool {
+        return toolbarController.isToolbarMinimized
+    }
+    
     var isTabOverviewPresented: Bool {
         return tabOverview.isPresented
     }
@@ -251,10 +254,6 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
     
     func setSwipeInsertionProgress(_ progress: CGFloat, for tab: Tab) {
         tabOverview.setInteractiveInsertionProgress(progress, forTabWithID: tab.id)
-    }
-    
-    func setPendingTabExpansion(to tab: Tab?) {
-        tabBar.setPendingExpansion(to: tab)
     }
     
     func beginTabOverviewSwipe(isHorizontal: Bool) {

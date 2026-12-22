@@ -1,5 +1,9 @@
 name: Build Reynard
 
+# A push to this branch starts a standard (normal IPA + TrollStore TIPA)
+# build, reusing a compatible completed Gecko cache when available. On a push trigger there
+# are no workflow_call inputs, so checkout_ref falls back to github.sha
+# and nightly defaults to false.
 on:
   workflow_call:
     inputs:
@@ -11,16 +15,54 @@ on:
         description: Build nightly version
         default: false
         type: boolean
+  push:
+    branches:
+      - zh-hans/upstream-main
+      - feat/120hz-remote-context
 
 permissions:
   contents: read
+  actions: read
+
+# Do not cancel an in-progress build when a new run is triggered on the
+# same ref: a warming run must be allowed to finish so its sccache entries
+# and Gecko checkpoints are saved. A new run queues instead.
+concurrency:
+  group: reynard-build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  gecko-inputs:
+    name: Resolve completed Gecko inputs
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run_id: ${{ steps.reuse.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find compatible completed branch build
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/reuse_gecko.py resolve
+
+  # NOTE: the nojemalloc (Jailbroken) variant is disabled in this fork.
+  # Only the standard variant is built; it produces both Reynard.ipa and
+  # Reynard-TrollStore.tipa.
   gecko-standard-1:
     name: Build Gecko (1/3)
+    needs: gecko-inputs
+    if: ${{ needs.gecko-inputs.outputs.run_id == '' }}
     uses: ./.github/workflows/build-gecko.yml
     with:
-      checkout_ref: ${{ inputs.checkout_ref }}
+      checkout_ref: ${{ inputs.checkout_ref || github.sha }}
       variant: standard
 
   gecko-standard-2:
@@ -29,7 +71,7 @@ jobs:
     if: ${{ needs.gecko-standard-1.outputs.checkpoint != '' }}
     uses: ./.github/workflows/build-gecko.yml
     with:
-      checkout_ref: ${{ inputs.checkout_ref }}
+      checkout_ref: ${{ inputs.checkout_ref || github.sha }}
       variant: standard
       checkpoint: ${{ needs.gecko-standard-1.outputs.checkpoint }}
 
@@ -39,55 +81,23 @@ jobs:
     if: ${{ needs.gecko-standard-2.outputs.checkpoint != '' }}
     uses: ./.github/workflows/build-gecko.yml
     with:
-      checkout_ref: ${{ inputs.checkout_ref }}
+      checkout_ref: ${{ inputs.checkout_ref || github.sha }}
       variant: standard
       checkpoint: ${{ needs.gecko-standard-2.outputs.checkpoint }}
       final: true
 
-  gecko-nojemalloc-1:
-    name: Build Gecko (no jemalloc) (1/3)
-    uses: ./.github/workflows/build-gecko.yml
-    with:
-      checkout_ref: ${{ inputs.checkout_ref }}
-      variant: nojemalloc
-
-  gecko-nojemalloc-2:
-    name: Build Gecko (no jemalloc) (2/3)
-    needs: gecko-nojemalloc-1
-    if: ${{ needs.gecko-nojemalloc-1.outputs.checkpoint != '' }}
-    uses: ./.github/workflows/build-gecko.yml
-    with:
-      checkout_ref: ${{ inputs.checkout_ref }}
-      variant: nojemalloc
-      checkpoint: ${{ needs.gecko-nojemalloc-1.outputs.checkpoint }}
-
-  gecko-nojemalloc-3:
-    name: Build Gecko (no jemalloc) (3/3)
-    needs: gecko-nojemalloc-2
-    if: ${{ needs.gecko-nojemalloc-2.outputs.checkpoint != '' }}
-    uses: ./.github/workflows/build-gecko.yml
-    with:
-      checkout_ref: ${{ inputs.checkout_ref }}
-      variant: nojemalloc
-      checkpoint: ${{ needs.gecko-nojemalloc-2.outputs.checkpoint }}
-      final: true
-
   app-standard:
     name: Package Reynard.ipa and Reynard-TrollStore.tipa
-    needs: [gecko-standard-1, gecko-standard-2, gecko-standard-3]
-    if: ${{ !cancelled() && !failure() }}
-    uses: ./.github/workflows/build-app.yml
+    needs: [gecko-inputs, gecko-standard-1, gecko-standard-2, gecko-standard-3]
+    # always() so packaging still runs when Gecko finishes in stage 1
+    # and stages 2/3 are skipped (no checkpoint); !failure()/!cancelled()
+    # still stop it after a real failure or cancellation.
+    if: ${{ always() && !cancelled() && !failure() }}
+    uses: ./.github/workflows/build-app-only.yml
     with:
-      checkout_ref: ${{ inputs.checkout_ref }}
-      nightly: ${{ inputs.nightly }}
+      checkout_ref: ${{ inputs.checkout_ref || github.sha }}
+      # On a push trigger there are no workflow_call inputs, so
+      # inputs.nightly is empty; build-app.yml requires a boolean.
+      nightly: ${{ inputs.nightly || false }}
       variant: standard
-
-  app-nojemalloc:
-    name: Package Reynard-Jailbroken.ipa
-    needs: [gecko-nojemalloc-1, gecko-nojemalloc-2, gecko-nojemalloc-3]
-    if: ${{ !cancelled() && !failure() }}
-    uses: ./.github/workflows/build-app.yml
-    with:
-      checkout_ref: ${{ inputs.checkout_ref }}
-      nightly: ${{ inputs.nightly }}
-      variant: nojemalloc
+      gecko_run_id: ${{ needs.gecko-inputs.outputs.run_id }}

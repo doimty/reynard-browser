@@ -65,13 +65,37 @@ for patch_file in $patch_files; do
 	rel_path="${patch_file#$PATCH_DIR/}"
 	echo "Applying $rel_path..."
 
-	if ! git -C "$SUBMODULE_PATH" apply --3way --whitespace=nowarn "$patch_file"; then
-		echo "Failed to apply $rel_path."
-		echo "Resolve conflicts in $SUBMODULE_PATH, then press Enter to continue or type q to stop."
-		read -r response
-		if [[ "$response" == "q" || "$response" == "Q" ]]; then
+	# Fail fast: exact-context check first. A patch that only applies with
+	# offsets, or that needs --3way to resolve, is refused instead of being
+	# silently papered over: a fuzzy patch can ship the wrong code.
+	# (git apply --check exits 0 on offset application, so the offset
+	# warning in its output is checked explicitly.)
+	while true; do
+		if check_output="$(git -C "$SUBMODULE_PATH" apply --check --whitespace=nowarn "$patch_file" 2>&1)"; then
+			if echo "$check_output" | grep -qi "offset"; then
+				echo "Refusing $rel_path: it applies only with offsets."
+				echo "$check_output"
+				exit 1
+			fi
+			break
+		fi
+
+		echo "Failed to apply $rel_path (exact-context check failed):"
+		echo "$check_output"
+		if [[ -t 0 ]]; then
+			echo "Resolve conflicts in $SUBMODULE_PATH, then press Enter to retry or type q to stop."
+			read -r response
+			if [[ "$response" == "q" || "$response" == "Q" ]]; then
+				exit 1
+			fi
+		else
 			exit 1
 		fi
+	done
+
+	if ! git -C "$SUBMODULE_PATH" apply --whitespace=nowarn "$patch_file"; then
+		echo "Failed to apply $rel_path."
+		exit 1
 	fi
 done
 

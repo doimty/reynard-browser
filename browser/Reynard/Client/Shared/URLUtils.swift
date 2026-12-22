@@ -6,12 +6,15 @@
 //
 
 import Foundation
+import Network
 
 enum URLUtils {
     struct URLMatchComponents {
         let hostAndPort: String
         let suffix: String
     }
+    
+    private static let displayStringMaximumLength = 512
     
     static func isWebURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
@@ -61,6 +64,15 @@ enum URLUtils {
         }
         
         return trimmedValue
+    }
+    
+    static func isBlankURL(_ urlString: String?) -> Bool {
+        guard let urlString = urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !urlString.isEmpty else {
+            return true
+        }
+        
+        return urlString.lowercased().hasPrefix("about:blank")
     }
     
     static func fixTLDTypo(in value: String) -> String {
@@ -175,6 +187,31 @@ enum URLUtils {
         return host
     }
     
+    static func highLevelDomain(fromHost host: String) -> String? {
+        guard !host.isEmpty else {
+            return nil
+        }
+        
+        let isIPAddress = IPv4Address(host) != nil || IPv6Address(host) != nil
+        guard !isIPAddress else {
+            return host
+        }
+        
+        let components = host.components(separatedBy: ".")
+        var domain = ""
+        var foundTopLevelDomain = false
+        for index in components.indices.reversed() {
+            domain = components[index...].joined(separator: ".")
+            if _CFHostIsDomainTopLevel(domain as CFString) {
+                foundTopLevelDomain = true
+            } else if foundTopLevelDomain {
+                break
+            }
+        }
+        
+        return foundTopLevelDomain ? domain : nil
+    }
+    
     static func displayString(for url: URL) -> String {
         strippedURLString(url.absoluteString, trimsTrailingSlash: true)
     }
@@ -186,6 +223,24 @@ enum URLUtils {
         }
         
         return host
+    }
+    
+    static func titleDisplayString(for title: String, url: String?) -> String {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedTitle.isEmpty else {
+            return trimmedTitle
+        }
+        
+        guard let value = restorableURL(from: url).map({ String($0.prefix(displayStringMaximumLength)) }) else {
+            return NSLocalizedString("Untitled", comment: "")
+        }
+        
+        if let url = URL(string: value),
+           isWebURL(url) {
+            return hostDisplayString(for: url)
+        }
+        
+        return strippedURLString(value, trimsTrailingSlash: true)
     }
     
     static func strippedURLString(

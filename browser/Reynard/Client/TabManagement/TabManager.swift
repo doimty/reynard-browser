@@ -21,6 +21,27 @@ enum TabRemovalBehavior {
     case none
 }
 
+enum TabArrangement {
+    case title
+    case website
+    
+    func orders(_ tab: Tab, before otherTab: Tab) -> Bool {
+        switch self {
+        case .title:
+            return tab.title.localizedStandardCompare(otherTab.title) == .orderedAscending
+        case .website:
+            switch (tab.highLevelDomain, otherTab.highLevelDomain) {
+            case let (domain?, otherDomain?):
+                return domain.localizedStandardCompare(otherDomain) == .orderedAscending
+            case (.some, nil):
+                return true
+            case (nil, _):
+                return false
+            }
+        }
+    }
+}
+
 enum TabInsertionTarget: Equatable {
     case end
     case afterSelected
@@ -44,6 +65,8 @@ enum TabManagerUpdateReason {
     case favicon
     case navigationState
     case loading
+    case userGestureLoad
+    case navigationRequest
     case loadError
     case thumbnail
     case restorationThumbnail
@@ -64,18 +87,17 @@ protocol TabListSource: AnyObject {
 
 protocol TabManagerDelegate: AnyObject {
     func tabManagerDidChangeTabs(_ tabManager: TabManager)
+    func tabManagerDidLoadRestoredFavicons(_ tabManager: TabManager)
     func tabManagerDidTerminateSelectedTab(_ tabManager: TabManager)
     func tabManager(_ tabManager: TabManager, didSelect tab: Tab, previous previousTab: Tab?)
     func tabManager(_ tabManager: TabManager, didReplaceSelectedSession previousSession: GeckoSession, with replacementSession: GeckoSession)
     func tabManager(_ tabManager: TabManager, didUpdate tab: Tab, reason: TabManagerUpdateReason)
-    func tabManager(_ tabManager: TabManager, didFinishLoading session: GeckoSession)
     func tabManager(_ tabManager: TabManager, animateReturnTo tab: Tab, completion: @escaping () -> Void)
     func tabManager(_ tabManager: TabManager, animateNewTabSelectionTo tab: Tab, completion: @escaping () -> Void)
 }
 
 extension TabManagerDelegate {
     func tabManagerDidTerminateSelectedTab(_ tabManager: TabManager) {}
-    func tabManager(_ tabManager: TabManager, didFinishLoading session: GeckoSession) {}
     func tabManager(_ tabManager: TabManager, didReplaceSelectedSession previousSession: GeckoSession, with replacementSession: GeckoSession) {}
     func tabManager(_ tabManager: TabManager, animateNewTabSelectionTo tab: Tab, completion: @escaping () -> Void) {
         completion()
@@ -119,6 +141,16 @@ final class TabManager: NSObject {
         func move(from sourceIndex: Int, to destinationIndex: Int) {
             let selectedTab = self.selectedTab
             tabs.insert(tabs.remove(at: sourceIndex), at: destinationIndex)
+            
+            if let selectedTab,
+               let index = tabs.firstIndex(where: { $0 === selectedTab }) {
+                selectedIndex = index
+            }
+        }
+        
+        func sort(by arrangement: TabArrangement) {
+            let selectedTab = self.selectedTab
+            tabs.sort(by: arrangement.orders)
             
             if let selectedTab,
                let index = tabs.firstIndex(where: { $0 === selectedTab }) {
@@ -322,10 +354,6 @@ final class TabManager: NSObject {
         }
     }
     
-    func notifyFinishedLoading(_ session: GeckoSession) {
-        delegate?.tabManager(self, didFinishLoading: session)
-    }
-    
     // MARK: - Startup
     
     func createInitialTab(_ startup: TabStartup) {
@@ -394,6 +422,7 @@ final class TabManager: NSObject {
         
         let selectedTabList = tabList(for: selectedTabMode)
         let selectedTab = selectedTabList.tabs[max(selectedTabList.selectedIndex, 0)]
+        selectedTab.favicon = faviconStore.cachedFavicon(for: selectedTab.url)
         
         if Prefs.HomepageSettings.openingScreen == .lastTab,
            sessionManager.isForeground {
@@ -402,6 +431,7 @@ final class TabManager: NSObject {
         }
         
         (regularTabs + privateTabs).forEach(loadRestoredThumbnail)
+        loadRestoredFavicons(of: regularTabs + privateTabs)
         
         delegate?.tabManagerDidChangeTabs(self)
         
@@ -428,6 +458,35 @@ final class TabManager: NSObject {
         }
     }
     
+    private func loadRestoredFavicons(of tabs: [Tab]) {
+        let group = DispatchGroup()
+        for tab in tabs where tab.favicon == nil {
+            let url = tab.url
+            group.enter()
+            faviconStore.loadCachedFavicon(for: url) { [weak tab] favicon in
+                defer {
+                    group.leave()
+                }
+
+                guard let tab,
+                      tab.favicon == nil,
+                      tab.url == url else {
+                    return
+                }
+
+                tab.favicon = favicon
+            }
+        }
+
+        group.notify(queue: .main) { [weak self] in
+            guard let self else {
+                return
+            }
+
+            self.delegate?.tabManagerDidLoadRestoredFavicons(self)
+        }
+    }
+
     private func makeRestoredTab(from snapshot: TabManagementStore.TabSnapshot, isPrivate: Bool) -> Tab {
         let sessionHandler = makeSessionHandler()
         let tab = Tab(
@@ -444,7 +503,6 @@ final class TabManager: NSObject {
             title: snapshot.title,
             url: snapshot.url,
             createdAt: snapshot.createdAt,
-            favicon: faviconStore.cachedFavicon(for: snapshot.url),
             isMuted: snapshot.isMuted,
             isPrivate: isPrivate
         )
@@ -766,6 +824,12 @@ final class TabManager: NSObject {
         
         tabList(for: mode).move(from: sourceIndex, to: destinationIndex)
         persistState()
+    }
+    
+    func arrangeTabs(by arrangement: TabArrangement, mode: TabMode) {
+        tabList(for: mode).sort(by: arrangement)
+        persistState()
+        delegate?.tabManagerDidChangeTabs(self)
     }
     
     func removeTab(_ tab: Tab, behavior: TabRemovalBehavior) {
@@ -1123,6 +1187,7 @@ final class TabManager: NSObject {
         tab.state.suppressInitialNavigation = false
         tab.state.displayState = .pending(navigationInput)
         notifyUpdate(for: tab, reason: .location)
+        notifyUpdate(for: tab, reason: .navigationRequest)
         
         let navigationInputRange = NSRange(location: 0, length: (navigationInput as NSString).length)
         let shouldNavigateDirectly = lenientURLExpression.firstMatch(in: navigationInput, range: navigationInputRange) != nil
@@ -1137,7 +1202,7 @@ final class TabManager: NSObject {
     }
     
     @discardableResult
-    func openExternalURL(_ url: URL) -> Tab? {
+    func openExternalInput(_ input: String) -> Tab? {
         let selectedURL = selectedTab?.url?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let isSelectedTabBlank = selectedURL.isEmpty || selectedURL.hasPrefix("about:blank")
         
@@ -1149,7 +1214,7 @@ final class TabManager: NSObject {
             tab = createTab(selecting: true)
         }
         
-        browse(to: url.absoluteString, in: tab)
+        browse(to: input, in: tab)
         return tab
     }
     
