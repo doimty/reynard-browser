@@ -8,17 +8,11 @@
 import UIKit
 
 enum ActionBarStyle {
-    case compact
     case standard
     
     var height: CGFloat {
         if #available(iOS 26.0, *) { return 68 }
-        switch self {
-        case .compact:
-            return 41
-        case .standard:
-            return 62
-        }
+        return 62
     }
 }
 
@@ -37,10 +31,9 @@ final class ActionBar: UIView {
     enum Item: Equatable {
         case findInPage(query: String? = nil)
         case pageZoom
-        case keyboardDismissal
         
         var style: ActionBarStyle {
-            return self == .keyboardDismissal ? .compact : .standard
+            return .standard
         }
     }
     
@@ -70,7 +63,6 @@ final class ActionBar: UIView {
     }
     
     var onClose: (() -> Void)?
-    var onKeyboardDismissal: (() -> Void)?
     
     private(set) var item: Item?
     
@@ -82,10 +74,6 @@ final class ActionBar: UIView {
         return !isHidden
     }
     
-    var isShowingKeyboardDismissal: Bool {
-        return item == .keyboardDismissal && !isHidden && alpha > 0
-    }
-    
     var isKeyboardDocked = false {
         didSet {
             if #available(iOS 26.0, *) { updateHeight() }
@@ -94,11 +82,11 @@ final class ActionBar: UIView {
     
     private let findInPageActionBar = FindInPageActionBar()
     private let pageZoomActionBar = PageZoomActionBar()
-    private let keyboardDismissalActionBar = KeyboardDismissalActionBar()
     private var hasPreparedFindInPageDismissal = false
     private var hasDismissedModernContent = false
     private var heightConstraint: NSLayoutConstraint!
     private var findInPageBottomConstraint: NSLayoutConstraint!
+    private var findInPageConstraints: [NSLayoutConstraint] = []
     
     private let closeShadowView: UIView = {
         let view = UIView()
@@ -160,9 +148,6 @@ final class ActionBar: UIView {
         findInPageActionBar.onDismiss = { [weak self] in
             self?.onClose?()
         }
-        keyboardDismissalActionBar.onDone = { [weak self] in
-            self?.onKeyboardDismissal?()
-        }
     }
     
     required init?(coder: NSCoder) {
@@ -203,23 +188,22 @@ final class ActionBar: UIView {
             hasDismissedModernContent = false
         }
         if case let .findInPage(query)? = item {
+            if findInPageActionBar.superview == nil {
+                insertSubview(findInPageActionBar, at: 0)
+                NSLayoutConstraint.activate(findInPageConstraints)
+            }
             if !isShowingFindInPage || query != nil {
                 hasPreparedFindInPageDismissal = false
                 findInPageActionBar.prepareForPresentation(query: query)
             }
-            findInPageActionBar.isHidden = false
         } else {
             prepareForDismissal()
-            findInPageActionBar.isHidden = true
+            findInPageActionBar.removeFromSuperview()
         }
         self.item = item
         updateHeight()
         isHidden = item == nil
         pageZoomActionBar.isHidden = item != .pageZoom
-        keyboardDismissalActionBar.isHidden = item != .keyboardDismissal
-        if #unavailable(iOS 26.0) {
-            closeShadowView.isHidden = item == .keyboardDismissal
-        }
     }
     
     @available(iOS 26.0, *)
@@ -292,9 +276,7 @@ final class ActionBar: UIView {
     }
     
     private func configureHierarchy() {
-        addSubview(findInPageActionBar)
         addSubview(pageZoomActionBar)
-        addSubview(keyboardDismissalActionBar)
         addSubview(closeShadowView)
         closeShadowView.addSubview(closeBackground)
         closeShadowView.addSubview(closeButton)
@@ -312,6 +294,12 @@ final class ActionBar: UIView {
     
     private func configureConstraints() {
         findInPageBottomConstraint = findInPageActionBar.bottomAnchor.constraint(equalTo: bottomAnchor)
+        findInPageConstraints = [
+            findInPageActionBar.topAnchor.constraint(equalTo: topAnchor),
+            findInPageActionBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            findInPageActionBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            findInPageBottomConstraint,
+        ]
         heightConstraint = heightAnchor.constraint(equalToConstant: ActionBarStyle.standard.height)
         NSLayoutConstraint.activate([
             heightConstraint,
@@ -320,16 +308,6 @@ final class ActionBar: UIView {
             pageZoomActionBar.leadingAnchor.constraint(equalTo: leadingAnchor),
             pageZoomActionBar.trailingAnchor.constraint(equalTo: trailingAnchor),
             pageZoomActionBar.bottomAnchor.constraint(equalTo: bottomAnchor),
-            
-            findInPageActionBar.topAnchor.constraint(equalTo: topAnchor),
-            findInPageActionBar.leadingAnchor.constraint(equalTo: leadingAnchor),
-            findInPageActionBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            findInPageBottomConstraint,
-            
-            keyboardDismissalActionBar.topAnchor.constraint(equalTo: topAnchor),
-            keyboardDismissalActionBar.leadingAnchor.constraint(equalTo: leadingAnchor),
-            keyboardDismissalActionBar.trailingAnchor.constraint(equalTo: trailingAnchor),
-            keyboardDismissalActionBar.bottomAnchor.constraint(equalTo: bottomAnchor),
             
             closeShadowView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -UX.horizontalInset),
             closeShadowView.centerYAnchor.constraint(equalTo: centerYAnchor),

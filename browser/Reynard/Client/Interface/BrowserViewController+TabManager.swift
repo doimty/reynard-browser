@@ -27,18 +27,27 @@ extension BrowserViewController: TabManagerDelegate {
         updateNavigationButtons()
         updatePageActionButtons()
         
-        if !tabOverview.isPresented && !tabOverview.isTransitionRunning {
+        let isTabOverviewHidden = !tabOverview.isPresented && !tabOverview.isTransitionRunning
+        if isTabOverviewHidden {
             tabOverview.setMode(TabOverview.Mode(tabMode: tabManager.selectedTabMode), animated: false)
         }
         
         tabOverview.applyPendingTabChanges()
         let animateTabBarVisibility = tabBar.visibility != targetTabBarVisibility
-        tabBar.reloadTabs()
         updateBrowserLayout(animated: animateTabBarVisibility)
+        tabBar.reloadTabs(animated: isTabOverviewHidden)
         homepageOverlayCoordinator.updatePresentation(animated: false)
-        tabBar.updateLayout()
     }
     
+    func tabManagerDidLoadRestoredFavicons(_ tabManager: TabManager) {
+        tabBar.reloadTabs(animated: false)
+        if tabOverview.isPresented {
+            (tabManager.regularTabs + tabManager.privateTabs).forEach { tabOverview.refreshTab(withID: $0.id) }
+        } else {
+            tabOverview.reloadTabs()
+        }
+    }
+
     func tabManagerDidTerminateSelectedTab(_ tabManager: TabManager) {
         guard let tab = tabManager.selectedTab else {
             return
@@ -48,18 +57,11 @@ extension BrowserViewController: TabManagerDelegate {
         contentView.updateLoadError(for: tab)
     }
     
-    func tabManager(_ tabManager: TabManager, didFinishLoading session: GeckoSession) {
-        contentView.didFinishLoading(session: session)
-    }
-    
     func tabManager(_ tabManager: TabManager, didSelect tab: Tab, previous previousTab: Tab?) {
         browserChrome.addressBar.clearKeyCommandHint()
-        toolbarController.unlock(for: .pageNavigation)
-        toolbarController.reset()
-        tabBar.setPendingExpansion(to: nil)
         
-        if tab.state.loadingState.isLoading {
-            toolbarController.lock(for: .pageNavigation)
+        if previousTab !== tab && tabOverview.presentationState == .hidden {
+            toolbarController.reset()
         }
         
         browserChrome.addressBar.setLoadingProgress(
@@ -71,13 +73,13 @@ extension BrowserViewController: TabManagerDelegate {
         updateNavigationButtons()
         updatePageActionButtons()
         
-        if !tabOverview.isPresented && !tabOverview.isTransitionRunning {
+        let isTabOverviewHidden = !tabOverview.isPresented && !tabOverview.isTransitionRunning
+        if isTabOverviewHidden {
             tabOverview.setMode(TabOverview.Mode(tabMode: tabManager.selectedTabMode), animated: false)
             tabOverview.reloadTabs()
         }
         
         let animateTabBarVisibility = tabBar.visibility != targetTabBarVisibility
-        tabBar.reloadTabs()
         homepageOverlayCoordinator.updatePresentation(animated: false)
         
         if animateTabBarVisibility {
@@ -86,6 +88,8 @@ extension BrowserViewController: TabManagerDelegate {
             updateBrowserLayoutIfNeeded(animated: false)
             setNeedsStatusBarAppearanceUpdate()
         }
+        
+        tabBar.reloadTabs(animated: isTabOverviewHidden)
         
         contentView.setTab(
             tab,
@@ -147,8 +151,6 @@ extension BrowserViewController: TabManagerDelegate {
             if isSelectedTab {
                 contentView.keyCommandDelegate = self
                 browserChrome.addressBar.clearKeyCommandHint()
-                contentView.resetScrollTracking()
-                toolbarController.reset(preserveManualCollapse: true)
                 contentView.noteHistoryLocationChange(isLoading: tab.state.loadingState.isLoading)
                 refreshAddressBar()
                 browserChrome.updatePageZoomLevel(tab.session.settings.pageZoom.level)
@@ -187,13 +189,7 @@ extension BrowserViewController: TabManagerDelegate {
                 
                 if tab.state.loadingState.isLoading {
                     contentView.updateLoadError(for: tab)
-                    contentView.resetScrollTracking()
-                    toolbarController.lock(for: .pageNavigation)
                 } else {
-                    toolbarController.unlock(for: .pageNavigation)
-                }
-                
-                if !tab.state.loadingState.isLoading {
                     contentView.finishHistoryLoad()
                 }
             }
@@ -228,6 +224,14 @@ extension BrowserViewController: TabManagerDelegate {
             
         case .audio:
             refreshAddressBarAudioButton()
+            
+        case .userGestureLoad:
+            if isSelectedTab {
+                toolbarController.reset(preserveManualCollapse: true)
+            }
+            
+        case .navigationRequest:
+            toolbarController.expand()
         }
     }
     
@@ -241,7 +245,6 @@ extension BrowserViewController: TabManagerDelegate {
             return
         }
         
-        tabBar.setPendingExpansion(to: tab)
         browserChrome.addressBar.animateAutomaticTabTransition(to: tab, completion: completion)
     }
     
@@ -312,7 +315,7 @@ extension BrowserViewController: TabThumbnailControllerDelegate {
     }
     
     func tabThumbnailController(_ controller: TabThumbnailController, showsHomepageIn tab: Tab) -> Bool {
-        return homepageOverlayCoordinator.isHomepageTab(tab)
+        return tab.showsHomepage
     }
     
     func tabThumbnailController(_ controller: TabThumbnailController, captureGeometryFor tab: Tab) -> TabThumbnailController.CaptureGeometry? {
@@ -320,7 +323,7 @@ extension BrowserViewController: TabThumbnailControllerDelegate {
             return nil
         }
         
-        let isHomepage = homepageOverlayCoordinator.isHomepageTab(tab)
+        let isHomepage = tab.showsHomepage
         return TabThumbnailController.CaptureGeometry(
             cropRect: cropRect,
             windowSize: view.bounds.size,
@@ -329,12 +332,16 @@ extension BrowserViewController: TabThumbnailControllerDelegate {
         )
     }
     
+    func tabThumbnailControllerCanCollapseToolbar(_ controller: TabThumbnailController) -> Bool {
+        return toolbarController.canCollapse
+    }
+    
     func tabThumbnailController(
         _ controller: TabThumbnailController,
         renderThumbnailOf tab: Tab,
         completion: @escaping (UIImage?) -> Void
     ) {
-        if homepageOverlayCoordinator.isHomepageTab(tab) {
+        if tab.showsHomepage {
             homepageOverlayCoordinator.makeThumbnail(for: tab, completion: completion)
             return
         }

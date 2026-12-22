@@ -1,0 +1,38 @@
+name: Build app only (reuse Gecko)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gecko_run_id:
+        description: Successful branch build with identical engine inputs and a completed Gecko cache
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      checkout_ref:
+        required: true
+        type: string
+      nightly:
+        default: false
+        type: boolean
+      variant:
+        default: standard
+        type: string
+      gecko_run_id:
+        description: Completed Gecko cache (empty uses the current build's completed engine)
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  app-only:
+    name: Archive and verify cached Gecko app
+    uses: ./.github/workflows/build-app.yml
+    with:
+      checkout_ref: ${{ inputs.checkout_ref || github.sha }}
+      nightly: ${{ inputs.nightly || false }}
+      variant: ${{ inputs.variant || 'standard' }}
+      gecko_run_id: ${{ inputs.gecko_run_id }}

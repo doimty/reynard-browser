@@ -23,6 +23,9 @@ final class ContentView: UIView {
         static let phoneSearchFocusedBottomInset: CGFloat = 94
         static let focusedInputBottomClearance: CGFloat = 12
         static let focusedInputOffsetThreshold: CGFloat = 0.5
+        // Focused element this close to the page bottom is treated as part
+        // of a bottom-anchored composer (text area + button row).
+        static let focusedInputComposerProximity: CGFloat = 120
     }
     
     struct State: Equatable {
@@ -57,23 +60,35 @@ final class ContentView: UIView {
     private var contentBottomOffset: CGFloat = 0
     private var toolbarTopOffset: CGFloat = 0
     private var contentTopInset: CGFloat = 0
+    private var scrollTopInset: CGFloat = 0
     private var contentBottomInset: CGFloat = 0
     private var webContentBottomOffset: CGFloat = 0
     private var focusedInputOffset: CGFloat = 0
+    private var focusedInputElementOffset: CGFloat = 0
+    // Full keyboard overlap: how far the page bottom must move up to sit
+    // above the keyboard. Applied as transform translation only (see
+    // updateFocusedInputRelocation), never as an engine resize.
+    private var keyboardViewportInset: CGFloat = 0
+    private var keyboardOffsetTracksViewport = false
+    private var focusedInputKeyboardFrame: CGRect?
+    private var focusedInputKeyboardBottomInset: CGFloat = 0
+    private var isUpdatingKeyboardViewport = false
     private var transitionTransform: CGAffineTransform = .identity
     private var keyboardLayoutTask: Task<Void, Never>?
-    private var resizesPageWithToolbar = false
     
     private var canGoBack = false
     private var canGoForward = false
     private var backPreviewImage: UIImage?
     private var forwardPreviewImage: UIImage?
+    private var backRequiresToolbar = false
+    private var forwardRequiresToolbar = false
     private var isNavigationGestureEnabled = false
     private var returnsToOpenerOnBack = false
     private var returnsToOpenerWhenSwipeEnds = false
     private var compositionPausedSession: GeckoSession?
     private var webContentSize: CGSize?
     
+    private let transitionClipView = TransitionClipView()
     private let webContentView = WebContentView()
     private let overlayContentView = OverlayContentView()
     private lazy var navigationGestureController = NavigationGestureController(
@@ -84,8 +99,11 @@ final class ContentView: UIView {
     var onBack: (() -> Void)?
     var onForward: (() -> Void)?
     var onNavigationGestureBegan: (() -> Void)?
+    var onNavigationGestureWillEnd: ((_ cancelled: Bool, _ destinationRequiresToolbar: Bool) -> Void)?
     var onNavigationGestureEnded: (() -> Void)?
-    var onVerticalScroll: ((CGFloat, CGFloat) -> Void)?
+    var onScrollMetricsChange: ((WebContentView.ScrollMetrics) -> Void)?
+    var onScrollEnd: (() -> Void)?
+    var shouldScrollToTop: (() -> Bool)?
     var onAppearanceChanged: (() -> Void)?
     
     private var topConstraint: NSLayoutConstraint?
@@ -132,14 +150,18 @@ final class ContentView: UIView {
     
     private func configureAppearance() {
         translatesAutoresizingMaskIntoConstraints = false
-        backgroundColor = .systemBackground
+        transitionClipView.backgroundColor = .systemBackground
+        transitionClipView.layer.cornerCurve = .continuous
     }
     
     private func configureHierarchy() {
         webContentView.translatesAutoresizingMaskIntoConstraints = false
         overlayContentView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(webContentView)
-        addSubview(overlayContentView)
+        transitionClipView.frame = bounds
+        transitionClipView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(transitionClipView)
+        transitionClipView.addSubview(webContentView)
+        transitionClipView.addSubview(overlayContentView)
     }
     
     private func configureConstraints() {
@@ -157,8 +179,14 @@ final class ContentView: UIView {
     private func configureNavigationGestures() {
         navigationGestureController.delegate = self
         
-        webContentView.onVerticalScroll = { [weak self] delta, position in
-            self?.onVerticalScroll?(delta, position)
+        webContentView.onScrollMetricsChange = { [weak self] metrics in
+            self?.onScrollMetricsChange?(metrics)
+        }
+        webContentView.onScrollEnd = { [weak self] in
+            self?.onScrollEnd?()
+        }
+        webContentView.shouldScrollToTop = { [weak self] in
+            return self?.shouldScrollToTop?() ?? true
         }
     }
     
@@ -201,13 +229,16 @@ final class ContentView: UIView {
         maxHeight: CGFloat,
         minHeight: CGFloat,
         contentTopInset: CGFloat,
+        scrollTopInset: CGFloat,
         contentBottomInset: CGFloat,
-        webContentBottomOffset: CGFloat
+        webContentBottomOffset: CGFloat,
+        anchor: GeckoDynamicToolbarAnchor
     ) {
-        defer { updateToolbarLayout() }
+        defer { updateToolbarLayout(anchor: anchor) }
         
         dynamicToolbarMaxHeight = maxHeight
         dynamicToolbarMinHeight = minHeight
+        self.scrollTopInset = scrollTopInset
         self.contentBottomInset = contentBottomInset
         guard abs(contentTopInset - self.contentTopInset) > 0.5
                 || abs(webContentBottomOffset - self.webContentBottomOffset) > 0.5 else {
@@ -218,18 +249,32 @@ final class ContentView: UIView {
         self.webContentBottomOffset = webContentBottomOffset
         updateContentBottomInset()
         superview?.layoutIfNeeded()
+        refreshKeyboardViewport()
     }
     
-    func applyToolbarOffsets(top: CGFloat, bottom: CGFloat, resizesPage: Bool, refresh: Bool = false) {
+    func applyToolbarOffsets(
+        top: CGFloat,
+        bottom: CGFloat,
+        scrollBottomInset: CGFloat,
+        anchor: GeckoDynamicToolbarAnchor,
+        refresh: Bool = false,
+        isAnimating: Bool = false
+    ) {
         let contentBottomOffset = -bottom
-        guard refresh || top != toolbarTopOffset || contentBottomOffset != self.contentBottomOffset
-                || resizesPage != resizesPageWithToolbar else {
+        let offsetsChanged = top != toolbarTopOffset
+        || contentBottomOffset != self.contentBottomOffset
+        || scrollBottomInset != contentBottomInset
+        guard refresh || offsetsChanged else {
             return
         }
+        let bottomInsetGrowth = scrollBottomInset - contentBottomInset
+        let anchorsBottom = anchor == .bottom
+        || bottomInsetGrowth > 0 && webContentView.reduceBottomBounce(by: bottomInsetGrowth)
         toolbarTopOffset = top
-        resizesPageWithToolbar = resizesPage
         self.contentBottomOffset = contentBottomOffset
-        updateToolbarLayout()
+        contentBottomInset = scrollBottomInset
+        updateToolbarLayout(anchor: anchorsBottom ? .bottom : anchor, isAnimating: isAnimating)
+        refreshKeyboardViewport()
     }
     
     func configureLayout(
@@ -241,7 +286,7 @@ final class ContentView: UIView {
         webContentBottomConstraint = bottomConstraint
         webContentView.extendPageBackground(from: topAnchor, to: bottomAnchor)
         webContentView.positionErrorView(from: topAnchor, to: bottomAnchor, viewport: self)
-        webContentView.positionRefreshIndicator(below: self.topAnchor)
+        webContentView.positionRefreshControl(below: self.topAnchor)
         overlayContentView.topAnchor.constraint(equalTo: topAnchor).isActive = true
         overlayContentView.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
         overlayContentView.configureContentLayout(
@@ -250,42 +295,48 @@ final class ContentView: UIView {
         )
     }
     
-    private func updateToolbarLayout() {
-        let toolbarHeight = resizesPageWithToolbar
-        ? dynamicToolbarMaxHeight - toolbarTopOffset + contentBottomOffset
-        : dynamicToolbarMaxHeight
-        session?.setDynamicToolbarMaxHeight(toolbarHeight, minHeight: dynamicToolbarMinHeight)
+    private func updateToolbarLayout(
+        anchor: GeckoDynamicToolbarAnchor = .topWhenAtTop,
+        isAnimating: Bool = false
+    ) {
+        webContentView.setHiddenTopBarHeight(toolbarTopOffset)
+        session?.setDynamicToolbarMaxHeight(dynamicToolbarMaxHeight, minHeight: dynamicToolbarMinHeight)
         session?.setContentOffsets(
-            top: resizesPageWithToolbar ? 0 : -toolbarTopOffset,
-            bottom: resizesPageWithToolbar ? 0 : contentBottomOffset,
-            topInset: layoutTopInset,
+            top: -toolbarTopOffset,
+            bottom: contentBottomOffset,
+            topInset: contentTopInset,
+            scrollTopInset: scrollTopInset,
             bottomInset: contentBottomInset,
-            contentTranslationY: transform.ty
+            contentTranslationY: transform.ty,
+            anchor: anchor,
+            isAnimating: isAnimating
         )
-    }
-    
-    private var layoutTopInset: CGFloat {
-        return contentTopInset - (resizesPageWithToolbar ? toolbarTopOffset : 0)
     }
     
     private func applyLayoutState(
         topAnchor: NSLayoutYAxisAnchor,
         bottomAnchor: NSLayoutYAxisAnchor
     ) {
-        let nextTopConstraint = self.topAnchor.constraint(equalTo: topAnchor)
-        let nextBottomConstraint = self.bottomAnchor.constraint(equalTo: bottomAnchor)
-        guard canActivateConstraints([nextTopConstraint, nextBottomConstraint]) else {
-            return
+        let usesSameAnchors = topConstraint?.secondAnchor === topAnchor
+        && bottomConstraint?.secondAnchor === bottomAnchor
+        if !usesSameAnchors {
+            let nextTopConstraint = self.topAnchor.constraint(equalTo: topAnchor)
+            let nextBottomConstraint = self.bottomAnchor.constraint(equalTo: bottomAnchor)
+            guard canActivateConstraints([nextTopConstraint, nextBottomConstraint]) else {
+                return
+            }
+
+            topConstraint?.isActive = false
+            bottomConstraint?.isActive = false
+
+            NSLayoutConstraint.activate([nextTopConstraint, nextBottomConstraint])
+            topConstraint = nextTopConstraint
+            bottomConstraint = nextBottomConstraint
         }
         
-        topConstraint?.isActive = false
-        bottomConstraint?.isActive = false
-        
-        NSLayoutConstraint.activate([nextTopConstraint, nextBottomConstraint])
-        topConstraint = nextTopConstraint
-        bottomConstraint = nextBottomConstraint
         updateLayoutOffsets()
         transform = contentTransform
+        updateToolbarLayout(anchor: .none)
         updatePullToRefreshAvailability()
     }
     
@@ -328,6 +379,10 @@ final class ContentView: UIView {
     
     private func updateContentBottomInset() {
         let constraintOffset = layoutState.mode == .standard ? 0 : focusedInputOffset
+        // The keyboard overlap is handled by transform translation, not by
+        // shrinking this constraint: animating the engine view's height
+        // makes Gecko resize/reflow on every keyboard animation frame,
+        // which is what made the keyboard feel stiff.
         webContentBottomConstraint?.constant = webContentBottomOffset - constraintOffset
     }
     
@@ -343,6 +398,25 @@ final class ContentView: UIView {
     }
     
     // MARK: - Focused Input Relocation
+
+    private var viewportInsets: UIEdgeInsets {
+        UIEdgeInsets(
+            top: max(0, contentTopInset - toolbarTopOffset),
+            left: 0,
+            bottom: max(0, dynamicToolbarMaxHeight - contentTopInset + contentBottomOffset),
+            right: 0
+        )
+    }
+
+    private func refreshKeyboardViewport() {
+        guard !isUpdatingKeyboardViewport, let focusedInputKeyboardFrame else { return }
+        updateFocusedInputRelocation(
+            above: focusedInputKeyboardFrame,
+            bottomInset: focusedInputKeyboardBottomInset,
+            animationDuration: 0,
+            animationOptions: []
+        )
+    }
     
     func updateFocusedInputRelocation(
         above keyboardFrame: CGRect?,
@@ -357,7 +431,48 @@ final class ContentView: UIView {
             )
             return
         }
+
+        focusedInputKeyboardFrame = keyboardFrame
+        focusedInputKeyboardBottomInset = bottomInset
+        isUpdatingKeyboardViewport = true
+        defer { isUpdatingKeyboardViewport = false }
+        superview?.layoutIfNeeded()
+        if layoutState.mode == .standard, let engineView = session.engineView {
+            let engineFrame = engineView.convert(engineView.bounds, to: self)
+            let keyboardTop = keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
+            // How far the page bottom must move up to clear the keyboard.
+            // This used to shrink the Gecko viewport (bottom constraint),
+            // animated with the keyboard: the engine view's height then
+            // changed on every animation frame and Gecko reflowed/repainted
+            // per frame, so the page could not track the keyboard smoothly
+            // (stiff). Native app UI does not have this problem because
+            // UIKit layout is same-frame; a web page is laid out by Gecko
+            // asynchronously. Before 0.25.0.8 the page was only translated
+            // by transform, which Core Animation composites without any
+            // Gecko resize, and it tracked the keyboard. Keep that: store
+            // the overlap and let the metrics pass fold it into the
+            // transform offset for bottom-anchored composers.
+            let nextInset = calculateKeyboardViewportInset(
+                engineBottom: engineFrame.maxY,
+                toolbarBottomInset: viewportInsets.bottom,
+                keyboardTop: keyboardTop
+            )
+            let insetChanged = abs(nextInset - keyboardViewportInset) > UX.focusedInputOffsetThreshold
+            keyboardViewportInset = nextInset
+            if insetChanged {
+                applyFocusedInputOffset()
+                animateLayout(duration: animationDuration, options: animationOptions)
+            }
+            guard insetChanged || keyboardLayoutTask == nil else { return }
+        }
         
+        // Metrics arrive asynchronously; animate over whatever is left of
+        // the keyboard animation so the offset lands when the keyboard
+        // does instead of starting a second full-length animation late.
+        let animationStart = CACurrentMediaTime()
+        let remainingDuration = {
+            max(0, animationDuration - (CACurrentMediaTime() - animationStart))
+        }
         keyboardLayoutTask?.cancel()
         keyboardLayoutTask = Task { @MainActor [weak self] in
             let metrics = await session.focusedInputMetrics()
@@ -365,35 +480,50 @@ final class ContentView: UIView {
             keyboardLayoutTask = nil
             guard session === self.session, isDisplaying(session: session) else { return }
             guard let metrics, let engineView = session.engineView else {
-                resetFocusedInputRelocation(
-                    animationDuration: animationDuration,
-                    animationOptions: animationOptions
-                )
+                focusedInputElementOffset = 0
+                keyboardOffsetTracksViewport = false
+                applyFocusedInputOffset()
+                animateLayout(duration: remainingDuration(), options: animationOptions)
                 return
             }
-            
+
             superview?.layoutIfNeeded()
             let engineFrame = engineView.convert(engineView.bounds, to: self)
-            let viewportFrame = engineFrame.inset(by: UIEdgeInsets(
-                top: max(0, contentTopInset - toolbarTopOffset),
-                left: 0,
-                bottom: max(0, dynamicToolbarMaxHeight - contentTopInset + contentBottomOffset),
-                right: 0
-            ))
-            let newOffset = calculateFocusedInputOffset(
-                focusedInputBottom: viewportFrame.minY + viewportFrame.height * metrics.bottomRatio,
+            let viewportFrame = engineFrame.inset(by: viewportInsets)
+            let focusedInputBottom = viewportFrame.minY + viewportFrame.height * metrics.bottomRatio
+            focusedInputElementOffset = calculateFocusedInputOffset(
+                focusedInputBottom: focusedInputBottom,
                 webContentBottom: viewportFrame.maxY,
                 caretTop: metrics.caretTop.map { engineFrame.minY + $0 },
                 keyboardTop: keyboardFrame.minY - bottomInset - frame.minY - focusedInputOffset
             )
-            guard abs(newOffset - focusedInputOffset) > UX.focusedInputOffsetThreshold else {
+            // DOM metrics measure only the focused element. A fixed
+            // composer's button row sits below the text area, so when the
+            // element is near the page bottom, translate by the full
+            // keyboard overlap instead: the whole page bottom (composer
+            // included) lands above the keyboard, with no engine resize.
+            // This is what the viewport shrink achieved, minus the
+            // per-frame Gecko reflow.
+            keyboardOffsetTracksViewport =
+                viewportFrame.maxY - focusedInputBottom <= UX.focusedInputComposerProximity
+            let previousOffset = focusedInputOffset
+            applyFocusedInputOffset()
+            guard abs(focusedInputOffset - previousOffset) > UX.focusedInputOffsetThreshold else {
                 return
             }
-            
-            focusedInputOffset = newOffset
-            updateLayoutOffsets()
-            animateLayout(duration: animationDuration, options: animationOptions)
+            animateLayout(duration: remainingDuration(), options: animationOptions)
         }
+    }
+
+    private func calculateKeyboardViewportInset(
+        engineBottom: CGFloat,
+        toolbarBottomInset: CGFloat,
+        keyboardTop: CGFloat
+    ) -> CGFloat {
+        // The engine is no longer shrunk, so its bottom is already the
+        // untranslated page bottom; do not add the inset back.
+        let unobscuredBottom = engineBottom - toolbarBottomInset
+        return max(0, unobscuredBottom - keyboardTop + UX.focusedInputBottomClearance)
     }
     
     private func calculateFocusedInputOffset(
@@ -409,15 +539,28 @@ final class ContentView: UIView {
         return min(elementOffset, maximumViewOffset, caretLimit ?? maximumViewOffset)
     }
     
+    private func applyFocusedInputOffset() {
+        focusedInputOffset = max(
+            focusedInputElementOffset,
+            keyboardOffsetTracksViewport ? keyboardViewportInset : 0
+        )
+        updateLayoutOffsets()
+    }
+
     func resetFocusedInputRelocation(
         animationDuration: TimeInterval = 0,
         animationOptions: UIView.AnimationOptions = []
     ) {
         keyboardLayoutTask?.cancel()
         keyboardLayoutTask = nil
-        guard focusedInputOffset != 0 else { return }
-        
+        focusedInputKeyboardFrame = nil
+        focusedInputKeyboardBottomInset = 0
+        guard focusedInputOffset != 0 || keyboardViewportInset != 0 else { return }
+
         focusedInputOffset = 0
+        focusedInputElementOffset = 0
+        keyboardViewportInset = 0
+        keyboardOffsetTracksViewport = false
         updateLayoutOffsets()
         animateLayout(duration: animationDuration, options: animationOptions)
     }
@@ -425,6 +568,7 @@ final class ContentView: UIView {
     private func animateLayout(duration: TimeInterval, options: UIView.AnimationOptions) {
         guard duration > 0 else {
             transform = contentTransform
+            updateToolbarLayout(anchor: .none)
             superview?.layoutIfNeeded()
             return
         }
@@ -435,6 +579,8 @@ final class ContentView: UIView {
             options: [options, .beginFromCurrentState, .allowUserInteraction]
         ) {
             self.transform = self.contentTransform
+            // Gecko also uses this translation to undo safe-area movement for fixed layers.
+            self.updateToolbarLayout(anchor: .none)
             self.superview?.layoutIfNeeded()
         }
     }
@@ -498,14 +644,6 @@ final class ContentView: UIView {
         webContentView.updateRestorationThumbnail(for: tab, animated: true)
     }
     
-    func resetScrollTracking() {
-        webContentView.resetScrollTracking()
-    }
-    
-    func didFinishLoading(session: GeckoSession) {
-        webContentView.didFinishLoading(session: session)
-    }
-    
     func isDisplaying(session: GeckoSession) -> Bool {
         webContentView.isDisplaying(session: session)
     }
@@ -537,6 +675,30 @@ final class ContentView: UIView {
         webContentView.addWebViewInteraction(interaction)
     }
     
+    func addWebViewGestureRecognizer(_ recognizer: UIGestureRecognizer) {
+        webContentView.addWebViewGestureRecognizer(recognizer)
+    }
+    
+    var isTouchingPage: Bool {
+        return webContentView.isTouchingPage
+    }
+    
+    var touchHandling: GeckoInputHandling? {
+        return webContentView.touchHandling
+    }
+    
+    var isTouchHeldByPage: Bool {
+        return webContentView.isTouchHeldByPage
+    }
+    
+    var isPageFirstResponder: Bool {
+        return session?.engineView?.isFirstResponder == true
+    }
+    
+    func resignPageFirstResponder() {
+        _ = session?.engineView?.resignFirstResponder()
+    }
+    
     // MARK: - History Navigation
     
     func setHistoryNavigation(
@@ -545,6 +707,8 @@ final class ContentView: UIView {
         returnsToOpenerOnBack: Bool,
         backPreviewImage: UIImage?,
         forwardPreviewImage: UIImage?,
+        backRequiresToolbar: Bool,
+        forwardRequiresToolbar: Bool,
         isNavigationGestureEnabled: Bool
     ) {
         self.canGoBack = canGoBack
@@ -552,6 +716,8 @@ final class ContentView: UIView {
         self.returnsToOpenerOnBack = returnsToOpenerOnBack
         self.backPreviewImage = backPreviewImage
         self.forwardPreviewImage = forwardPreviewImage
+        self.backRequiresToolbar = backRequiresToolbar
+        self.forwardRequiresToolbar = forwardRequiresToolbar
         self.isNavigationGestureEnabled = isNavigationGestureEnabled
     }
     
@@ -613,6 +779,32 @@ final class ContentView: UIView {
         isHidden = hidden
     }
     
+    func setTransitionClip(_ clipRect: CGRect?, cornerRadius: CGFloat) {
+        let isClipping = clipRect != nil
+        let frame = clipRect ?? bounds
+        transitionClipView.layer.cornerRadius = isClipping ? cornerRadius : 0
+        guard transitionClipView.frame != frame || transitionClipView.clipsToBounds != isClipping else {
+            return
+        }
+
+        transitionClipView.frame = frame
+        transitionClipView.clipsToBounds = isClipping
+        transitionClipView.setNeedsLayout()
+        transitionClipView.layoutIfNeeded()
+    }
+
+    func setTransitionInteractionEnabled(_ enabled: Bool) {
+        guard isUserInteractionEnabled != enabled else {
+            return
+        }
+
+        if !enabled {
+            endEditing(true)
+        }
+
+        isUserInteractionEnabled = enabled
+    }
+
     func frame(in view: UIView) -> CGRect {
         convert(bounds, to: view)
     }
@@ -671,6 +863,10 @@ final class ContentView: UIView {
         overlayContentView.setController(viewController, for: page, in: parentViewController)
     }
     
+    func setOverlayControllerDisappeared(for page: OverlayContentView.Page) {
+        overlayContentView.setAppearance(false, for: page)
+    }
+    
     func layoutOverlayIfNeeded() {
         overlayContentView.layoutIfNeeded()
     }
@@ -704,6 +900,15 @@ extension ContentView: NavigationGestureControllerDelegate {
     func navigationGestureControllerDidBeginNavigationGesture(_ controller: NavigationGestureController) {
         onNavigationGestureBegan?()
         updatePullToRefreshAvailability()
+    }
+    
+    func navigationGestureController(
+        _ controller: NavigationGestureController,
+        willEndNavigationGestureIn direction: NavigationGestureController.Direction,
+        cancelled: Bool
+    ) {
+        let destinationRequiresToolbar = direction == .back ? backRequiresToolbar : forwardRequiresToolbar
+        onNavigationGestureWillEnd?(cancelled, !cancelled && destinationRequiresToolbar)
     }
     
     func navigationGestureController(
@@ -749,5 +954,11 @@ extension ContentView: NavigationGestureControllerDelegate {
         session.resumeComposition { [weak self] in
             self?.navigationGestureController.didRepaintAfterNavigation()
         }
+    }
+}
+
+private final class TransitionClipView: UIView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        return true
     }
 }
