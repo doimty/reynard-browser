@@ -57,7 +57,8 @@ def check_packages():
     check_run()
     source = json.loads(Path("browser/Reynard/Resources/Localizable.xcstrings").read_text())["strings"]
     expected_zh = {key: value["localizations"]["zh-Hans"] for key, value in source.items() if "zh-Hans" in value.get("localizations", {})}
-    require(len(expected_zh) == 551, "Expected 551 zh-Hans translations")
+    zh_hans_count = len(expected_zh)
+    require(zh_hans_count >= 559, "Expected at least 559 zh-Hans translations")
     manifest = {}
     for name in PACKAGES:
         package = DIST / name
@@ -92,7 +93,7 @@ def check_packages():
                 require(prefix + "ts_ptrace_jit" in archive.namelist(), "TrollStore JIT helper missing")
         data = package.read_bytes()
         manifest[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
-    (DIST / "verification.json").write_text(json.dumps({"result": "PASS", "commit": COMMIT, "run_id": RUN, "version": TAG, "zh_Hans": 551, "packages": manifest}, indent=2) + "\n")
+    (DIST / "verification.json").write_text(json.dumps({"result": "PASS", "commit": COMMIT, "run_id": RUN, "version": TAG, "zh_Hans": zh_hans_count, "packages": manifest}, indent=2) + "\n")
     (DIST / "SHA256SUMS").write_text("".join(f"{value['sha256']}  {name}\n" for name, value in manifest.items()))
     notes = Path(f".github/release-notes/{TAG}.zh-CN.md").read_text().strip() + f"""
 
@@ -103,7 +104,7 @@ def check_packages():
 构建与校验
 - 构建提交：{COMMIT}
 - 分支构建：https://github.com/{REPO}/actions/runs/{RUN}
-- 已校验版本、构建提交、非 Nightly、120Hz 标志与内核标记、551 条中文和未签名扩展配置。
+- 已校验版本、构建提交、非 Nightly、120Hz 标志与内核标记、{zh_hans_count} 条中文和未签名扩展配置。
 - 动画观感及设备实际帧率仍需真机使用验证。
 """
     (DIST / "release-notes.zh-CN.md").write_text(notes)
