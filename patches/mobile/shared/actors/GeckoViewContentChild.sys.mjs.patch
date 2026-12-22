@@ -1,5 +1,5 @@
 diff --git a/mobile/shared/actors/GeckoViewContentChild.sys.mjs b/mobile/shared/actors/GeckoViewContentChild.sys.mjs
-index 9ca6e15bed3e..7fbd777e2d62 100644
+index 9ca6e15..6ebbbff 100644
 --- a/mobile/shared/actors/GeckoViewContentChild.sys.mjs
 +++ b/mobile/shared/actors/GeckoViewContentChild.sys.mjs
 @@ -67,6 +67,37 @@ export class GeckoViewContentChild extends GeckoViewActorChild {
@@ -53,7 +53,7 @@ index 9ca6e15bed3e..7fbd777e2d62 100644
      switch (name) {
        case "GeckoView:DOMFullscreenEntered": {
          const windowUtils = this.contentWindow?.windowUtils;
-@@ -199,6 +236,82 @@ export class GeckoViewContentChild extends GeckoViewActorChild {
+@@ -199,6 +236,128 @@ export class GeckoViewContentChild extends GeckoViewActorChild {
      return false;
    }
  
@@ -133,6 +133,64 @@ index 9ca6e15bed3e..7fbd777e2d62 100644
 +    return metrics;
 +  }
 +
++  // Reynard: match Safari for mobile pages. A page that asks for
++  // width=device-width without a minimum-scale lets Gecko grow the layout
++  // viewport to the minimum-scale size whenever some content is wider than
++  // the screen, so position:fixed bars drift off screen (bug 1336346,
++  // bug 1423013). Adding minimum-scale=1 keeps the layout viewport at the
++  // device width. Zooming in still works. Turn off with the pref
++  // reynard.viewport.clampMinimumScale = false.
++  clampViewportMinimumScale(aMeta) {
++    if (
++      !Services.prefs.getBoolPref("reynard.viewport.clampMinimumScale", true)
++    ) {
++      return;
++    }
++    if (this.browsingContext.parent) {
++      return;
++    }
++    const win = aMeta?.ownerGlobal;
++    if (
++      !win?.HTMLMetaElement?.isInstance(aMeta) ||
++      aMeta.name?.toLowerCase() !== "viewport"
++    ) {
++      return;
++    }
++
++    const content = aMeta.getAttribute("content") || "";
++    const props = new Map();
++    for (const part of content.split(/[,;]/)) {
++      const [key, value = ""] = part.split("=");
++      if (key.trim()) {
++        props.set(key.trim().toLowerCase(), value.trim().toLowerCase());
++      }
++    }
++
++    if (props.get("width") !== "device-width" || props.has("minimum-scale")) {
++      return;
++    }
++    const initialScale = parseFloat(props.get("initial-scale"));
++    if (!isNaN(initialScale) && initialScale < 1) {
++      return;
++    }
++
++    const separator = content.trim() ? ", " : "";
++    aMeta.setAttribute("content", `${content}${separator}minimum-scale=1`);
++    debug`clampViewportMinimumScale: ${aMeta.getAttribute("content")}`;
++  }
++
    // eslint-disable-next-line complexity
    handleEvent(aEvent) {
      debug`handleEvent: ${aEvent.type}`;
+@@ -209,6 +368,11 @@ export class GeckoViewContentChild extends GeckoViewActorChild {
+         break;
+       }
+ 
++      case "DOMMetaAdded":
++      case "DOMMetaChanged":
++        this.clampViewportMinimumScale(aEvent.target);
++        break;
++
+       case "mozcaretstatechanged":
+         if (
+           aEvent.reason === "presscaret" ||
