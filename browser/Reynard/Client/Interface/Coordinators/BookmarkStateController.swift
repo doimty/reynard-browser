@@ -43,7 +43,13 @@ final class BookmarkStateController {
                 return
             }
             
-            self?.setState(state)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !Task.isCancelled, self.url == url else {
+                    return
+                }
+                
+                self.setState(state)
+            }
         }
     }
     
