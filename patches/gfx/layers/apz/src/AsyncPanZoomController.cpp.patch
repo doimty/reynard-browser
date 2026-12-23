@@ -477,7 +477,8 @@ index 1f48743cce4e..f03702fcc66d 100644
 +          Metrics().GetScrollableRect().Size(),
 +          Metrics().GetCompositionBounds().Height(),
 +          Metrics().IsRootContent()
-+              ? Metrics().GetCompositionSizeWithoutDynamicToolbar().Height()
++              ? ParentLayerCoord(
++                    Metrics().GetCompositionSizeWithoutDynamicToolbar().Height())
 +              : ParentLayerCoord(0),
 +          GetVelocityVector(),
 +          mScrollMetadata.GetSnapInfo().HasSnapPositions(),
