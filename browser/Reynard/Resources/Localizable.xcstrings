@@ -15246,6 +15246,58 @@
         }
       }
     },
+    "Edit Folder" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Edit Folder"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "编辑文件夹"
+          }
+        }
+      }
+    },
+    "Delete Folder?" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Delete Folder?" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除文件夹？" } }
+      }
+    },
+    "This folder can only be deleted when it is empty." : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "This folder can only be deleted when it is empty." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "只能删除空文件夹。" } }
+      }
+    },
+    "Folder Not Empty" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Folder Not Empty" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "文件夹不为空" } }
+      }
+    },
+    "Move or delete the folder’s contents before deleting this folder." : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Move or delete the folder’s contents before deleting this folder." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请先移动或删除文件夹中的内容，再删除此文件夹。" } }
+      }
+    },
+    "Unable to Save Folder" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Unable to Save Folder" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法保存文件夹" } }
+      }
+    },
+    "The folder could not be saved. Choose a different parent folder and try again." : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "The folder could not be saved. Choose a different parent folder and try again." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "无法保存文件夹，请选择其他上级文件夹后重试。" } }
+      }
+    },
     "Enable Add-on" : {
       "localizations" : {
         "cs" : {
