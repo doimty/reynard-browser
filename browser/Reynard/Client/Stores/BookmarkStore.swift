@@ -50,6 +50,12 @@ struct BookmarkFolderSnapshot: Hashable {
     let isProtected: Bool
 }
 
+struct BookmarkState: Equatable {
+    let url: URL
+    let isBookmarked: Bool
+    let isInFavorites: Bool
+}
+
 final class BookmarkStore {
     static let shared = BookmarkStore()
     static let changedFolderGUIDsUserInfoKey = "ChangedFolderGUIDs"
@@ -88,7 +94,9 @@ final class BookmarkStore {
     private let fileManager: FileManager
     private let storage: StorageURLs
     private let stateQueue = DispatchQueue(label: "com.minh-ton.Reynard.BookmarkStore.Queue", qos: .userInitiated)
+    private let searchQueue = DispatchQueue(label: "com.minh-ton.Reynard.BookmarkStore.SearchQueue", qos: .userInitiated)
     private var database: OpaquePointer?
+    private var searchDatabase: OpaquePointer?
     private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     
     // MARK: - Lifecycle
@@ -119,9 +127,18 @@ final class BookmarkStore {
                 seedDefaultBookmarksLocked()
             }
         }
+        
+        searchQueue.async {
+            self.openSearchDatabase()
+        }
     }
     
     deinit {
+        searchQueue.sync {
+            sqlite3_close(searchDatabase)
+            searchDatabase = nil
+        }
+        
         stateQueue.sync {
             guard let database else {
                 return
@@ -176,13 +193,13 @@ final class BookmarkStore {
     }
     
     func bookmarks(matchingPrefix query: String, limit: Int) -> [BookmarkSnapshot] {
-        stateQueue.sync {
+        searchQueue.sync {
             searchBookmarksPrefixLocked(matching: query, limit: limit)
         }
     }
     
     func bookmarks(matching query: String, limit: Int) -> [BookmarkSnapshot] {
-        stateQueue.sync {
+        searchQueue.sync {
             searchBookmarksLocked(matching: query, limit: limit)
         }
     }
@@ -190,6 +207,22 @@ final class BookmarkStore {
     func bookmark(savedFor url: URL) -> BookmarkSnapshot? {
         stateQueue.sync {
             bookmarkSnapshotLocked(url: url)
+        }
+    }
+    
+    func bookmarkState(for url: URL) async -> BookmarkState {
+        await withCheckedContinuation { continuation in
+            stateQueue.async {
+                let state = BookmarkState(
+                    url: url,
+                    isBookmarked: self.bookmarkSnapshotLocked(url: url) != nil,
+                    isInFavorites: self.containsBookmarkLocked(
+                        url: url,
+                        inFolderHierarchyWithGUID: Constants.favoritesFolderGUID
+                    )
+                )
+                continuation.resume(returning: state)
+            }
         }
     }
     
@@ -463,17 +496,25 @@ final class BookmarkStore {
             return
         }
         
+        database = openDatabase(flags: SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX)
+    }
+    
+    private func openSearchDatabase() {
+        searchDatabase = openDatabase(flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+        sqlite3_busy_timeout(searchDatabase, 2_500)
+    }
+    
+    private func openDatabase(flags: Int32) -> OpaquePointer? {
         var database: OpaquePointer?
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(storage.databaseURL.path, &database, flags, nil) == SQLITE_OK else {
             if let database {
                 sqlite3_close(database)
             }
             assertionFailure("Failed to open Bookmarks database")
-            return
+            return nil
         }
         
-        self.database = database
+        return database
     }
     
     private func configureDatabaseLocked() {
@@ -623,7 +664,7 @@ final class BookmarkStore {
         let escapedTitlePrefix = "\(escapedLikePattern(normalizedQuery))%"
         let escapedURLPrefix = "\(escapedLikePattern(URLUtils.normalizedURLStringForMatching(from: normalizedQuery)))%"
         
-        guard let statement = prepareStatementLocked(
+        guard let statement = prepareStatement(
    """
    SELECT id, guid, date_added, parentid, parentName, title, url
    FROM \(Constants.bookmarkTableName)
@@ -634,7 +675,8 @@ final class BookmarkStore {
      )
    ORDER BY date_added DESC, id DESC
    LIMIT ?;
-   """
+   """,
+            in: searchDatabase
         ) else {
             return []
         }
@@ -682,7 +724,7 @@ final class BookmarkStore {
     private func heuristicMatchesLocked(matching query: String, limit: Int) -> [BookmarkSnapshot] {
         if isHostOnlyQuery(query) {
             let upperBound = query + "\u{FFFF}"
-            guard let statement = prepareStatementLocked(
+            guard let statement = prepareStatement(
     """
     SELECT id, guid, date_added, parentid, parentName, title, url
     FROM \(Constants.bookmarkTableName)
@@ -691,7 +733,8 @@ final class BookmarkStore {
       AND host < ?
     ORDER BY date_added DESC, id DESC
     LIMIT ?;
-    """
+    """,
+                in: searchDatabase
             ) else {
                 return []
             }
@@ -719,7 +762,7 @@ final class BookmarkStore {
         let normalizedHost = urlComponents.hostAndPort.lowercased()
         let strippedPrefix = normalizedHost + urlComponents.suffix
         let upperBound = strippedPrefix + "\u{FFFF}"
-        guard let statement = prepareStatementLocked(
+        guard let statement = prepareStatement(
    """
    SELECT id, guid, date_added, parentid, parentName, title, url
    FROM \(Constants.bookmarkTableName)
@@ -729,7 +772,8 @@ final class BookmarkStore {
      AND stripped_url < ?
    ORDER BY date_added DESC, id DESC
    LIMIT ?;
-   """
+   """,
+            in: searchDatabase
         ) else {
             return []
         }
@@ -818,7 +862,7 @@ final class BookmarkStore {
         }
         
         let conditions = Array(
-            repeating: "(title LIKE ? COLLATE NOCASE OR url LIKE ? COLLATE NOCASE OR stripped_url LIKE ? COLLATE NOCASE OR host LIKE ? COLLATE NOCASE)",
+            repeating: "(title LIKE ? COLLATE NOCASE ESCAPE '\\' OR url LIKE ? COLLATE NOCASE ESCAPE '\\' OR stripped_url LIKE ? COLLATE NOCASE ESCAPE '\\' OR host LIKE ? COLLATE NOCASE ESCAPE '\\')",
             count: tokens.count
         ).joined(separator: " AND ")
         let sql = """
@@ -830,7 +874,7 @@ final class BookmarkStore {
   LIMIT ?;
   """
         
-        guard let statement = prepareStatementLocked(sql) else {
+        guard let statement = prepareStatement(sql, in: searchDatabase) else {
             return []
         }
         
@@ -1533,6 +1577,10 @@ final class BookmarkStore {
     }
     
     private func prepareStatementLocked(_ sql: String) -> OpaquePointer? {
+        return prepareStatement(sql, in: database)
+    }
+    
+    private func prepareStatement(_ sql: String, in database: OpaquePointer?) -> OpaquePointer? {
         guard let database else {
             return nil
         }
