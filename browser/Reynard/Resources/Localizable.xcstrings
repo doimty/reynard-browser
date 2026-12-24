@@ -19300,6 +19300,12 @@
             "state" : "translated",
             "value" : "JIT with Loopback VPN"
           }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "通过环回 VPN 启用 JIT"
+          }
         }
       }
     },
@@ -26261,6 +26267,12 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Please check that your pairing file is valid. If it wasn't generated with iloader, it might no longer work with Reynard. Generate a new one with iloader, import it in Settings, then enable JIT again.\n\nYou may use the browser without JIT temporarily until the next launch by activating JIT-Less Mode."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请检查配对文件是否有效。非 iloader 生成的配对文件可能不再适用于 Reynard。请用 iloader 生成新的配对文件，在设置中导入后重新启用 JIT。\n\n在下次启动前，你可以通过启用无 JIT 模式，暂时在不使用 JIT 的情况下使用浏览器。"
           }
         }
       }
