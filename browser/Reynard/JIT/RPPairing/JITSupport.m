@@ -93,7 +93,7 @@ static BOOL shouldDetachDebugSessionPID(int32_t pid) {
 
 static void startHeartbeat(DeviceProvider *provider) {
     dispatch_async(provider->heartbeatQueue, ^{
-        uint64_t currentInterval = 2;
+        uint64_t currentInterval = 15;
         while (provider->heartbeatRunning) {
             uint64_t newInterval = 0;
             IdeviceFfiError *ffiError = heartbeat_get_marco(provider->heartbeatClient, currentInterval, &newInterval);
@@ -105,6 +105,7 @@ static void startHeartbeat(DeviceProvider *provider) {
                 break;
             }
             
+            currentInterval = newInterval + 5;
             ffiError = heartbeat_send_polo(provider->heartbeatClient);
             if (ffiError) {
                 idevice_error_free(ffiError);
@@ -372,6 +373,10 @@ DeviceProvider *createDeviceProvider(NSString *pairingFilePath, NSString *target
     if (!ffiError) ffiError = heartbeat_send_polo(heartbeatClient);
     if (ffiError) idevice_error_free(ffiError);
     
+    return createDeviceProviderForTunnel(adapter, handshake, heartbeatClient, error);
+}
+
+DeviceProvider *createDeviceProviderForTunnel(AdapterHandle *adapter, RsdHandshakeHandle *handshake, HeartbeatClientHandle *heartbeatClient, NSError **error) {
     DeviceProvider *provider = calloc(1, sizeof(*provider));
     if (!provider) {
         heartbeat_client_free(heartbeatClient);

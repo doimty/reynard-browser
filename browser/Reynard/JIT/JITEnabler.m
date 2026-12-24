@@ -9,6 +9,7 @@
 #import "JITErrors.h"
 #import "JITSupport.h"
 #import "JITUtils.h"
+#import "LockdownTunnel.h"
 #import "Utils.h"
 #include <sys/stat.h>
 #include <errno.h>
@@ -205,7 +206,9 @@
 
 - (DeviceProvider *)getProviderOnProviderQueue:(NSError **)error {
     if (!self.sharedProvider) {
-        self.sharedProvider = createDeviceProvider(pairingFilePath(), @"10.7.0.1", error);
+        self.sharedProvider = self.usesLockdownTunnel
+        ? createLockdownDeviceProvider(pairingFilePath(), error)
+        : createDeviceProvider(pairingFilePath(), @"10.7.0.1", error);
         self.didEnsureDDIMounted = NO;
     }
 
