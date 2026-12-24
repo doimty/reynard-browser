@@ -28,15 +28,6 @@
 
 @implementation JITEnabler
 
-+ (JITEnabler *)shared {
-    static JITEnabler *sharedEnabler = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sharedEnabler = [[self alloc] init];
-    });
-    return sharedEnabler;
-}
-
 - (instancetype)init {
     self = [super init];
     if (self) {
@@ -230,7 +221,7 @@
 
         connected = connectDebugSession(provider, session, NULL);
         if (!connected) {
-            freeDeviceProvider(provider);
+            releaseDeviceProvider(provider);
             self.sharedProvider = NULL;
             provider = [self getProviderOnProviderQueue:&connectionError];
             connected = provider && connectDebugSession(provider, session, &connectionError);
@@ -241,10 +232,7 @@
 }
 
 - (void)dealloc {
-    if (_sharedProvider) {
-        freeDeviceProvider(_sharedProvider);
-        _sharedProvider = NULL;
-    }
+    releaseDeviceProvider(_sharedProvider);
 }
 
 @end

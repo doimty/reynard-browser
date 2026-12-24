@@ -120,11 +120,11 @@ final class JITSettingsSection: NSObject {
         guard #available(iOS 17.4, *) else { return }
         Prefs.JITSettings.isJITEnabled = sender.isOn
         guard sender.isOn else {
-            showRestartAlert()
+            applySettings()
             return
         }
         guard !DDIManager.shared.hasRequiredDDIFiles() else {
-            showRestartAlert()
+            applySettings()
             return
         }
         
@@ -228,7 +228,7 @@ final class JITSettingsSection: NSObject {
                 switch result {
                 case .success:
                     SettingsViewUtils.dismissPresentedAlert(alert, from: settingsController) {
-                        self.showRestartAlert()
+                        self.applySettings()
                     }
                 case .failure(let error):
                     Prefs.JITSettings.isJITEnabled = false
@@ -253,16 +253,10 @@ final class JITSettingsSection: NSObject {
         sender.isEnabled = Prefs.JITSettings.hasPairingFile
     }
     
-    private func showRestartAlert() {
-        let alert = UIAlertController(
-            title: NSLocalizedString("Restart Required", comment: ""),
-            message: NSLocalizedString("The app will now close for the JIT setting to take effect.", comment: ""),
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .default) { _ in
-            JITController.quitForSettingsChange()
-        })
-        settingsController?.present(alert, animated: true)
+    private func applySettings() {
+        JITController.shared.applySettings()
+        refreshDisplayedState()
+        settingsController?.tableView.reloadData()
     }
     
     private func connectSwitchActions() {

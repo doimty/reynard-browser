@@ -285,19 +285,10 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
     @objc private func loopbackVPNSwitchDidChange(_ sender: UISwitch) {
         guard #available(iOS 17.4, *), displayedSections.contains(.jit) else { return }
         Prefs.DeveloperSettings.jitWithLoopbackVPNEnabled = sender.isOn
-        showRestartAlert()
-    }
-    
-    private func showRestartAlert() {
-        let alert = UIAlertController(
-            title: NSLocalizedString("Restart Required", comment: ""),
-            message: NSLocalizedString("The app will now close for the JIT setting to take effect.", comment: ""),
-            preferredStyle: .alert
-        )
-        alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .default) { _ in
-            JITController.quitForSettingsChange()
-        })
-        present(alert, animated: true)
+        guard Prefs.JITSettings.isJITEnabled else {
+            return
+        }
+        JITController.shared.applySettings()
     }
     
     // MARK: - Footer
