@@ -248,6 +248,8 @@ final class JITController {
         let messageText: String
         if usePtraceJIT() {
             messageText = NSLocalizedString("It's extremely rare that you encounter this issue! Make sure that your TrollStore installation or jailbroken environment is properly configured.\n\nYou may use the browser without JIT temporarily until the next launch by activating JIT-Less Mode.", comment: "Paragraph break intentional")
+        } else if #unavailable(iOS 17.4) {
+            messageText = NSLocalizedString("JIT is not supported on the OS version you are using.", comment: "")
         } else if JITEnabler.shared.usesLoopbackVPN {
             messageText = NSLocalizedString("Please check that your pairing file is valid, your loopback VPN is on, and you're connected to a stable Wi-Fi network.\n\nYou may use the browser without JIT temporarily until the next launch by activating JIT-Less Mode.", comment: "Paragraph break intentional")
         } else {
@@ -304,11 +306,15 @@ final class JITController {
     
     private func disableJITAndQuit() {
         Prefs.JITSettings.isJITEnabled = false
-        quitApp()
+        Self.quitForSettingsChange()
     }
     
-    private func quitApp() {
-        UIApplication.shared.perform(#selector(NSXPCConnection.suspend))
+    static func quitForSettingsChange() {
+        let application = UIApplication.shared
+        let suspend = #selector(NSXPCConnection.suspend)
+        if application.responds(to: suspend) {
+            application.perform(suspend)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) {
             exit(EXIT_SUCCESS)
         }

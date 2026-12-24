@@ -1022,6 +1022,7 @@ final class BrowserPreferences {
             }
         }
         
+        @available(iOS 17.4, *)
         static var jitWithLoopbackVPNEnabled: Bool {
             get {
                 return prefs.bool(forSetting: "DeveloperSettings", key: "jitWithLoopbackVPNEnabled")
@@ -1148,7 +1149,8 @@ final class BrowserPreferences {
     // MARK: - JIT
     struct JITSettings {
         static var hasPairingFile: Bool {
-            FileManager.default.fileExists(atPath: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            guard #available(iOS 17.4, *) else { return false }
+            return FileManager.default.fileExists(atPath: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("pairingFile.plist", isDirectory: false).path)
         }
         

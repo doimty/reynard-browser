@@ -117,6 +117,7 @@ final class JITSettingsSection: NSObject {
     }
     
     @objc private func jitSwitchChanged(_ sender: UISwitch) {
+        guard #available(iOS 17.4, *) else { return }
         Prefs.JITSettings.isJITEnabled = sender.isOn
         guard sender.isOn else {
             showRestartAlert()
@@ -259,10 +260,7 @@ final class JITSettingsSection: NSObject {
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .default) { _ in
-            UIApplication.shared.perform(#selector(NSXPCConnection.suspend))
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) {
-                exit(EXIT_SUCCESS)
-            }
+            JITController.quitForSettingsChange()
         })
         settingsController?.present(alert, animated: true)
     }

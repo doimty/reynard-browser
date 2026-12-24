@@ -190,9 +190,11 @@
 }
 
 - (void)prewarm {
-    dispatch_sync(self.providerQueue, ^{
-        [self getProviderOnProviderQueue:NULL];
-    });
+    if (@available(iOS 17.4, *)) {
+        dispatch_sync(self.providerQueue, ^{
+            [self getProviderOnProviderQueue:NULL];
+        });
+    }
 }
 
 - (void)detachAllJITSessions {

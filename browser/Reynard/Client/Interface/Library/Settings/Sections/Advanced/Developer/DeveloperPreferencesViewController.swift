@@ -12,7 +12,6 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
         static let lineSpacing: CGFloat = 2
         static let portFieldWidth: CGFloat = 80
         static let portFieldHeight: CGFloat = 34
-        static let restartDelay = 1
     }
     
     private enum Section: CaseIterable {
@@ -37,7 +36,7 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
     
     private var isDebuggingEnabled = Prefs.DeveloperSettings.remoteDebuggingEnabled
     private let debugSwitch = UISwitch()
-    private let loopbackVPNSwitch = UISwitch()
+    private lazy var loopbackVPNSwitch = UISwitch()
     private weak var footerTextView: UITextView?
     private let portTextField: UITextField = {
         let textField = UITextField(
@@ -55,10 +54,12 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
         return textField
     }()
     
-    private var displayedSections: [Section] {
-        let unsandboxed = getEntitlementValue("com.apple.private.security.no-sandbox")
-        return Section.allCases.filter { !unsandboxed || $0 != .jit }
-    }
+    private let displayedSections: [Section] = {
+        guard #available(iOS 17.4, *), !getEntitlementValue("com.apple.private.security.no-sandbox") else {
+            return [.remoteDebugging]
+        }
+        return Section.allCases
+    }()
     
     private func displayedRows(in section: Section) -> [Row] {
         switch section {
@@ -105,13 +106,12 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
             action: #selector(debugSwitchDidChange),
             for: .valueChanged
         )
-        loopbackVPNSwitch.addTarget(
-            self,
-            action: #selector(loopbackVPNSwitchDidChange),
-            for: .valueChanged
-        )
-        if #unavailable(iOS 17.4) {
-            loopbackVPNSwitch.isEnabled = false
+        if displayedSections.contains(.jit) {
+            loopbackVPNSwitch.addTarget(
+                self,
+                action: #selector(loopbackVPNSwitchDidChange(_:)),
+                for: .valueChanged
+            )
         }
         portTextField.delegate = self
     }
@@ -120,7 +120,9 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
         super.viewWillAppear(animated)
         isDebuggingEnabled = Prefs.DeveloperSettings.remoteDebuggingEnabled
         debugSwitch.isOn = isDebuggingEnabled
-        loopbackVPNSwitch.isOn = Prefs.DeveloperSettings.jitWithLoopbackVPNEnabled
+        if #available(iOS 17.4, *), displayedSections.contains(.jit) {
+            loopbackVPNSwitch.isOn = Prefs.DeveloperSettings.jitWithLoopbackVPNEnabled
+        }
         portTextField.text = String(Prefs.DeveloperSettings.remoteDebuggingPort)
         tableView.reloadData()
     }
@@ -281,6 +283,7 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
     }
     
     @objc private func loopbackVPNSwitchDidChange(_ sender: UISwitch) {
+        guard #available(iOS 17.4, *), displayedSections.contains(.jit) else { return }
         Prefs.DeveloperSettings.jitWithLoopbackVPNEnabled = sender.isOn
         showRestartAlert()
     }
@@ -292,10 +295,7 @@ final class DeveloperPreferencesViewController: SettingsTableViewController, UIT
             preferredStyle: .alert
         )
         alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .default) { _ in
-            UIApplication.shared.perform(#selector(NSXPCConnection.suspend))
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(UX.restartDelay)) {
-                exit(EXIT_SUCCESS)
-            }
+            JITController.quitForSettingsChange()
         })
         present(alert, animated: true)
     }
