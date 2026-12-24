@@ -15,7 +15,7 @@ final class JITController {
     private let attachQueue = DispatchQueue(label: "com.minh-ton.Reynard.JITController.AttachQueue", qos: .userInitiated)
     private let attachWorkQueue = DispatchQueue(label: "com.minh-ton.Reynard.JITController.AttachWorkQueue", qos: .userInitiated, attributes: .concurrent)
     private let watchdogQueue = DispatchQueue(label: "com.minh-ton.Reynard.JITController.WatchdogQueue", qos: .userInitiated)
-    private var jitEnabler = JITEnabler()
+    private lazy var jitEnabler = JITEnabler()
     private var attachedPIDs: Set<Int32> = []
     private var preflightWatchdogs: [Int32: DispatchWorkItem] = [:]
     private var hasHandledFailure = false
@@ -52,10 +52,14 @@ final class JITController {
             return
         }
         
-        prewarmJITEnabler()
+        if #available(iOS 17.4, *), !usePtraceJIT() {
+            attachQueue.async { self.prewarmJITEnabler() }
+        }
     }
     
     func applySettings() {
+        guard #available(iOS 17.4, *), !usePtraceJIT() else { return }
+        pendingFailureAction = nil
         hasHandledFailure = false
         isJITLessModeActive = false
         
@@ -185,18 +189,16 @@ final class JITController {
         do {
             try jitEnabler.enableJIT(forPID: pid, hasTXMSupport: hasTXMSupport())
             attachQueue.sync {
+                guard self.jitEnabler === jitEnabler, attachedPIDs.contains(pid) else { return }
                 cancelPreflightWatchdog(for: pid)
                 ReportJITStatusForChild(pid, !isJITLessModeActive, newJITRuntimeInfo())
             }
         } catch {
             let nsError = error as NSError
             attachQueue.sync {
+                guard self.jitEnabler === jitEnabler, attachedPIDs.contains(pid) else { return }
                 cancelPreflightWatchdog(for: pid)
                 ReportJITStatusForChild(pid, false, newJITRuntimeInfo())
-                
-                guard attachedPIDs.contains(pid) else {
-                    return
-                }
                 handleJITFailure(error: nsError)
             }
         }
@@ -213,8 +215,11 @@ final class JITController {
                 return
             }
             
-            ReportJITStatusForChild(pid, false, newJITRuntimeInfo())
-            self.handleJITFailure(error: NSError(domain: "Reynard.JIT", code: Int(ETIMEDOUT), userInfo: nil))
+            self.attachQueue.async {
+                guard self.preflightWatchdogs[pid] === watchdog, !watchdog.isCancelled else { return }
+                ReportJITStatusForChild(pid, false, self.newJITRuntimeInfo())
+                self.handleJITFailure(error: NSError(domain: "Reynard.JIT", code: Int(ETIMEDOUT), userInfo: nil))
+            }
         }
         
         guard let watchdog else {
@@ -239,7 +244,7 @@ final class JITController {
     private func handleJITFailure(error: NSError) {
         activateJITLessMode()
         DispatchQueue.main.async {
-            guard !self.hasHandledFailure else {
+            guard self.isJITLessModeActive, !self.hasHandledFailure else {
                 return
             }
             self.hasHandledFailure = true
@@ -275,7 +280,7 @@ final class JITController {
             messageText = NSLocalizedString("It's extremely rare that you encounter this issue! Make sure that your TrollStore installation or jailbroken environment is properly configured.\n\nYou may use the browser without JIT temporarily until the next launch by activating JIT-Less Mode.", comment: "Paragraph break intentional")
         } else if #unavailable(iOS 17.4) {
             messageText = NSLocalizedString("JIT is not supported on the OS version you are using.", comment: "")
-        } else if #available(iOS 17.4, *), Prefs.DeveloperSettings.jitWithLoopbackVPNEnabled {
+        } else if Prefs.DeveloperSettings.jitWithLoopbackVPNEnabled {
             messageText = NSLocalizedString("Please check that your pairing file is valid, your loopback VPN is on, and you're connected to a stable Wi-Fi network.\n\nYou may use the browser without JIT temporarily until the next launch by activating JIT-Less Mode.", comment: "Paragraph break intentional")
         } else {
             messageText = NSLocalizedString("Please check that your pairing file is valid. If it wasn't generated with iloader, it might no longer work with Reynard. Generate a new one with iloader, import it in Settings, then enable JIT again.\n\nYou may use the browser without JIT temporarily until the next launch by activating JIT-Less Mode.", comment: "Paragraph break intentional")
@@ -334,7 +339,7 @@ final class JITController {
         Self.quitForSettingsChange()
     }
     
-    static func quitForSettingsChange() {
+    private static func quitForSettingsChange() {
         let application = UIApplication.shared
         let suspend = #selector(NSXPCConnection.suspend)
         if application.responds(to: suspend) {
