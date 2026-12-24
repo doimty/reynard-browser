@@ -46,6 +46,17 @@ def get_min_os_version(tag_name: str, base_min_os: str, min_os_bumps: dict[str, 
 
 	return min_os_bumps[max(bump_versions, key=parse_version)]
 
+def get_deployment_target() -> str:
+	xcconfig_path = Path(__file__).resolve().parents[3] / "browser" / "Configuration" / "Reynard.xcconfig"
+	for line in xcconfig_path.read_text(encoding="utf-8").splitlines():
+		key, separator, value = line.partition("=")
+		if separator and key.strip() == "IPHONEOS_DEPLOYMENT_TARGET":
+			deployment_target = value.strip()
+			if deployment_target:
+				return deployment_target
+
+	raise ValueError(f"IPHONEOS_DEPLOYMENT_TARGET not found in {xcconfig_path}")
+
 def build_versions(api_root: str, asset_name: str, base_min_os: str, min_os_bumps: dict[str, str], releases: list[dict]) -> list[dict]:
 	versions = []
 
@@ -92,9 +103,10 @@ def main() -> None:
 
 	source_data = json.loads(source_path.read_text(encoding="utf-8"))
 	app = source_data["apps"][0]
-	app["versions"] = build_versions(api_root, "Reynard.ipa", "17.4", {}, releases)
-	app["trollstore"] = build_versions(api_root, "Reynard-TrollStore.tipa", "14.0", {}, releases)
-	app["jailbroken"] = build_versions(api_root, "Reynard-Jailbroken.ipa", "13.0", {}, releases)
+	deployment_target = get_deployment_target()
+	app["versions"] = build_versions(api_root, "Reynard.ipa", deployment_target, {}, releases)
+	app["trollstore"] = build_versions(api_root, "Reynard-TrollStore.tipa", deployment_target, {}, releases)
+	app["jailbroken"] = build_versions(api_root, "Reynard-Jailbroken.ipa", deployment_target, {}, releases)
 
 	output = json.dumps(source_data, indent=2)
 	json.loads(output)
