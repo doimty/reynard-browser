@@ -70,12 +70,26 @@ jobs:
         if: ${{ steps.deps.outputs.cache-hit != 'true' }}
         run: ./tools/development/build-deps.sh
 
+      # Caches are branch-scoped: a run on main (the nightly) cannot restore
+      # a gecko-dist cache saved on zh-hans/upstream-main. Try the cache
+      # first (same run, or same branch), then fall back to the gecko-dist
+      # artifact that every successful build uploads at the end of this job.
       - name: Restore Gecko dist
+        id: dist-cache
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/gecko-dist.tar
           key: gecko-dist-${{ inputs.gecko_run_id || github.run_id }}-${{ inputs.variant }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ inputs.gecko_run_id == '' }}
+
+      - name: Download Gecko dist from source run
+        if: ${{ inputs.gecko_run_id != '' && steps.dist-cache.outputs.cache-hit != 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: gecko-dist-${{ inputs.variant }}
+          path: ${{ runner.temp }}
+          run-id: ${{ inputs.gecko_run_id }}
+          github-token: ${{ github.token }}
 
       - name: Extract Gecko dist
         run: tar -xpf "$RUNNER_TEMP/gecko-dist.tar"
@@ -149,6 +163,18 @@ jobs:
           name: Reynard-Jailbroken.ipa
           path: dist/Reynard-Jailbroken.ipa
           if-no-files-found: error
+          overwrite: true
+
+      # Lets later runs on any branch (the nightly on main) reuse this
+      # engine through download-artifact instead of the branch-scoped cache.
+      - name: Upload Gecko dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: gecko-dist-${{ inputs.variant }}
+          path: ${{ runner.temp }}/gecko-dist.tar
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 1
           overwrite: true
 
       - name: Upload Gecko reuse evidence
