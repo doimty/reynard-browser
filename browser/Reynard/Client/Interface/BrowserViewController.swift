@@ -138,6 +138,12 @@ final class BrowserViewController: UIViewController {
             self?.sidebarCoordinator.notifyScreenOrientationChanged(to: interfaceOrientation)
         }
     )
+    private(set) lazy var bookmarkStateController = BookmarkStateController(
+        onStateChange: { [weak self] state in
+            self?.browserChrome.setPageBookmarked(state?.isBookmarked ?? false)
+            self?.updateAddressBarMenu()
+        }
+    )
     
     private(set) var isShowingFullscreenMedia = false {
         didSet {
@@ -964,14 +970,20 @@ final class BrowserViewController: UIViewController {
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(newTabDisplayOptionDidChange),
-            name: .newTabDisplayOptionDidChange,
+            selector: #selector(appUpdateStatusDidChange),
+            name: .appUpdateAvailable,
             object: nil
         )
         NotificationCenter.default.addObserver(
             self,
-            selector: #selector(bookmarkStoreDidChange),
-            name: .bookmarkStoreDidChange,
+            selector: #selector(appUpdateStatusDidChange),
+            name: .appVersionUnsupported,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(newTabDisplayOptionDidChange),
+            name: .newTabDisplayOptionDidChange,
             object: nil
         )
     }
@@ -999,8 +1011,10 @@ final class BrowserViewController: UIViewController {
         browserChrome.setMenuButtonIndicatesUpdate(BrowserUpdates.shared.hasUpdate)
     }
     
-    @objc private func bookmarkStoreDidChange() {
-        updatePageActionButtons()
+    @objc private func appUpdateStatusDidChange() {
+        LaunchState.doAfterUIBecomesActive { [weak self] in
+            self?.presentOutdatedVersionAlertIfNeeded()
+        }
     }
     
     // MARK: - Keyboard
@@ -1260,9 +1274,10 @@ final class BrowserViewController: UIViewController {
         
         browserChrome.updatePageActions(
             canUsePageTools: url?.host != nil,
-            canShowReader: readerMode.isReaderable || readerMode.isActive,
-            isBookmarked: url.map { BookmarkStore.shared.bookmark(savedFor: $0) != nil } ?? false
+            canShowReader: readerMode.isReaderable || readerMode.isActive
         )
+        
+        bookmarkStateController.update(for: url)
     }
     
     private func expandToolbarForDialog(in session: GeckoSession) {

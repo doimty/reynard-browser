@@ -124,5 +124,5 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 -m pip install requests
-          python3 .github/update_source.py
-          gh release upload 0.0.1-a1 .github/source.json --clobber
+          python3 .github/workflows/scripts/update_source.py
+          gh release upload 0.0.1-a1 .github/workflows/scripts/source.json --clobber

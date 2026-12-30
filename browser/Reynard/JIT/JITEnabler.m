@@ -20,21 +20,13 @@
 @property(nonatomic, assign) BOOL didEnsureDDIMounted;
 @property(nonatomic, copy) NSString *jitHelper;
 
-- (DeviceProvider *)getProvider:(NSError **)error;
+- (DeviceProvider *)getProviderOnProviderQueue:(NSError **)error;
+- (BOOL)connectDebugSession:(DebugSession *)session error:(NSError **)error;
 - (void)resolveJITHelper;
 
 @end
 
 @implementation JITEnabler
-
-+ (JITEnabler *)shared {
-    static JITEnabler *sharedEnabler = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sharedEnabler = [[self alloc] init];
-    });
-    return sharedEnabler;
-}
 
 - (instancetype)init {
     self = [super init];
@@ -125,13 +117,10 @@
         // Thanks StikDebug!
         // https://github.com/StephenDev0/StikDebug
         
-        DeviceProvider *provider = [self getProvider:error];
-        if (!provider) return NO;
-        
         DebugSession session = {0};
         IdeviceFfiError *ffiError = NULL;
         
-        if (!connectDebugSession(provider, &session, @"10.7.0.1", error)) return NO;
+        if (![self connectDebugSession:&session error:error]) return NO;
         
         ProcessControlHandle *processControl = NULL;
         ffiError = process_control_new(session.remoteServer, &processControl);
@@ -164,8 +153,6 @@
         logger([NSString stringWithFormat:@"Attach response for pid %d: %@", pid, attachResponse.length > 0 ? @"<stop packet>" : @"<no response>"]);
         
         if (hasTXMSupport) {
-            registerJITEndpointForPID(pid, @"10.7.0.1", 49152);
-            
             DebugSession *persistentSession = malloc(sizeof(*persistentSession));
             if (!persistentSession) {
                 freeDebugSession(&session);
@@ -174,10 +161,6 @@
             }
             
             *persistentSession = session;
-            session.adapter = NULL;
-            session.handshake = NULL;
-            session.remoteServer = NULL;
-            session.debugProxy = NULL;
             
             // TXM iOS 26+ workaround
             dispatch_async(debugServiceQueue(), ^{
@@ -198,11 +181,14 @@
 }
 
 - (void)prewarm {
-    [self getProvider:NULL];
+    if (@available(iOS 17.4, *)) {
+        dispatch_sync(self.providerQueue, ^{
+            [self getProviderOnProviderQueue:NULL];
+        });
+    }
 }
 
 - (void)detachAllJITSessions {
-    resetJITEndpointMonitor();
     dispatch_sync(debugSessionStateQueue(), ^{
         NSMutableSet<NSNumber *> *active = activeDebugSessionPIDs();
         NSMutableSet<NSNumber *> *detachRequested = detachRequestedDebugSessionPIDs();
@@ -210,37 +196,43 @@
     });
 }
 
-- (DeviceProvider *)getProvider:(NSError **)error {
-    __block DeviceProvider *provider = NULL;
-    __block NSError *providerError = nil;
-    
+- (DeviceProvider *)getProviderOnProviderQueue:(NSError **)error {
+    if (!self.sharedProvider) {
+        self.sharedProvider = self.usesLoopbackVPN
+        ? createDeviceProvider(pairingFilePath(), @"10.7.0.1", error)
+        : createLockdownDeviceProvider(pairingFilePath(), error);
+        self.didEnsureDDIMounted = NO;
+    }
+
+    if (self.sharedProvider && !self.didEnsureDDIMounted) {
+        if (!ensureDDIMounted(self.sharedProvider, error)) return NULL;
+        self.didEnsureDDIMounted = YES;
+    }
+
+    return self.sharedProvider;
+}
+
+- (BOOL)connectDebugSession:(DebugSession *)session error:(NSError **)error {
+    __block BOOL connected = NO;
+    __block NSError *connectionError = nil;
     dispatch_sync(self.providerQueue, ^{
-        if (!self.sharedProvider) {
-            self.sharedProvider = createDeviceProvider(pairingFilePath(), @"10.7.0.1", &providerError);
-            self.didEnsureDDIMounted = NO;
+        DeviceProvider *provider = [self getProviderOnProviderQueue:&connectionError];
+        if (!provider) return;
+
+        connected = connectDebugSession(provider, session, NULL);
+        if (!connected) {
+            releaseDeviceProvider(provider);
+            self.sharedProvider = NULL;
+            provider = [self getProviderOnProviderQueue:&connectionError];
+            connected = provider && connectDebugSession(provider, session, &connectionError);
         }
-        
-        if (self.sharedProvider && !self.didEnsureDDIMounted) {
-            if (!ensureDDIMounted(self.sharedProvider, &providerError)) {
-                provider = NULL;
-                return;
-            }
-            self.didEnsureDDIMounted = YES;
-        }
-        
-        provider = self.sharedProvider;
     });
-    
-    if (!provider && error) *error = providerError;
-    return provider;
+    if (!connected && error) *error = connectionError;
+    return connected;
 }
 
 - (void)dealloc {
-    resetJITEndpointMonitor();
-    if (_sharedProvider) {
-        freeDeviceProvider(_sharedProvider);
-        _sharedProvider = NULL;
-    }
+    releaseDeviceProvider(_sharedProvider);
 }
 
 @end

@@ -13,6 +13,7 @@ final class NewBookmarkFolderViewController: UIViewController, UITableViewDataSo
     }
     
     private let store: BookmarkStore
+    private let folder: BookmarkFolderSnapshot?
     private let limitsToFavorites: Bool
     private var folderRows: [BookmarkFolderRow] = []
     private var selectedFolderID: String?
@@ -38,6 +39,7 @@ final class NewBookmarkFolderViewController: UIViewController, UITableViewDataSo
         textField.font = .preferredFont(forTextStyle: .body)
         textField.adjustsFontForContentSizeCategory = true
         textField.placeholder = NSLocalizedString("Title", comment: "")
+        textField.text = folder?.title
         textField.delegate = self
         textField.addTarget(self, action: #selector(validateSaveButton), for: .editingChanged)
         return textField
@@ -45,8 +47,14 @@ final class NewBookmarkFolderViewController: UIViewController, UITableViewDataSo
     
     // MARK: - Lifecycle
     
-    init(selectedFolderID: String? = nil, limitsToFavorites: Bool = false, store: BookmarkStore = .shared) {
-        self.selectedFolderID = selectedFolderID
+    init(
+        folder: BookmarkFolderSnapshot? = nil,
+        selectedFolderID: String? = nil,
+        limitsToFavorites: Bool = false,
+        store: BookmarkStore = .shared
+    ) {
+        self.folder = folder
+        self.selectedFolderID = selectedFolderID ?? folder?.parentGUID
         self.store = store
         self.limitsToFavorites = limitsToFavorites
         super.init(nibName: nil, bundle: nil)
@@ -59,17 +67,22 @@ final class NewBookmarkFolderViewController: UIViewController, UITableViewDataSo
     override func viewDidLoad() {
         super.viewDidLoad()
         
-        title = NSLocalizedString("New Folder", comment: "")
+        title = folder == nil ? NSLocalizedString("New Folder", comment: "") : NSLocalizedString("Edit Folder", comment: "")
         view.backgroundColor = .systemGroupedBackground
         navigationItem.largeTitleDisplayMode = .never
         
         if #available(iOS 26.0, *) {
-            navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancel))
-            navigationItem.leftBarButtonItem?.tintColor = .label
-            navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(createFolder))
+            if folder != nil {
+                navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .trash, target: self, action: #selector(deleteFolder))
+                navigationItem.leftBarButtonItem?.tintColor = .systemRed
+            } else {
+                navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .cancel, target: self, action: #selector(cancel))
+                navigationItem.leftBarButtonItem?.tintColor = .label
+            }
+            navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(saveFolder))
             navigationItem.rightBarButtonItem?.tintColor = .label
         } else {
-            navigationItem.rightBarButtonItem = UIBarButtonItem(title: NSLocalizedString("Save", comment: ""), style: .done, target: self, action: #selector(createFolder))
+            navigationItem.rightBarButtonItem = UIBarButtonItem(title: NSLocalizedString("Save", comment: ""), style: .done, target: self, action: #selector(saveFolder))
         }
         
         view.addSubview(tableView)
@@ -81,7 +94,7 @@ final class NewBookmarkFolderViewController: UIViewController, UITableViewDataSo
         ])
         
         let root = limitsToFavorites ? store.favoritesFolderHierarchy() : store.childFolders()
-        folderRows = makeBookmarkFolderRows(root: root, store: store)
+        folderRows = makeBookmarkFolderRows(root: root, excluding: folder?.guid, store: store)
         if selectedFolderID == nil {
             selectedFolderID = root.parent.guid
         }
@@ -143,14 +156,46 @@ final class NewBookmarkFolderViewController: UIViewController, UITableViewDataSo
     
     // MARK: - Actions
     
-    @objc private func createFolder() {
+    @objc private func saveFolder() {
         guard let title = titleField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty else {
             return
         }
         
-        _ = store.addFolder(title: title, to: selectedFolderID)
-        dismiss(animated: true)
+        let saved: Bool
+        if let folder {
+            saved = store.updateFolder(guid: folder.guid, title: title, parentGUID: selectedFolderID) != nil
+        } else {
+            saved = store.addFolder(title: title, to: selectedFolderID) != nil
+        }
+        if saved {
+            dismiss(animated: true)
+        } else {
+            showMessage(title: NSLocalizedString("Unable to Save Folder", comment: ""), message: NSLocalizedString("The folder could not be saved. Choose a different parent folder and try again.", comment: ""))
+        }
+    }
+    
+    @objc private func deleteFolder() {
+        guard let folder else {
+            return
+        }
+        let alert = UIAlertController(title: NSLocalizedString("Delete Folder?", comment: ""), message: NSLocalizedString("This folder can only be deleted when it is empty.", comment: ""), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: NSLocalizedString("Cancel", comment: ""), style: .cancel))
+        alert.addAction(UIAlertAction(title: NSLocalizedString("Delete", comment: ""), style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            guard self.store.removeFolder(guid: folder.guid) else {
+                self.showMessage(title: NSLocalizedString("Folder Not Empty", comment: ""), message: NSLocalizedString("Move or delete the folder’s contents before deleting this folder.", comment: ""))
+                return
+            }
+            self.dismiss(animated: true)
+        })
+        present(alert, animated: true)
+    }
+
+    private func showMessage(title: String, message: String) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: NSLocalizedString("OK", comment: ""), style: .default))
+        present(alert, animated: true)
     }
     
     @objc private func cancel() {
