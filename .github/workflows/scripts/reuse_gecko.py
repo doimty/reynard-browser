@@ -69,19 +69,31 @@ def runtime_identity(binary):
     return identity
 
 
+def has_dist_artifact(run_id, variant="standard"):
+    artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+    return any(a["name"] == f"gecko-dist-{variant}" and not a["expired"] for a in artifacts)
+
+
 def resolve():
+    # A cache is only restorable from the run's own branch or the default
+    # branch. Other branches' engines (the nightly runs on main, the source
+    # builds on zh-hans/upstream-main) are reused through the gecko-dist
+    # artifact instead, which build-app.yml downloads by run id.
+    readable = {os.environ.get("GITHUB_REF", ""), "refs/heads/" + json.loads(command("gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}"))["default_branch"]}
     runs = api("actions/workflows/build.yml/runs?event=push&status=success&branch=zh-hans%2Fupstream-main&per_page=30")
     for run in runs["workflow_runs"]:
         if not same_inputs(run["head_sha"]):
             continue
         key = f"gecko-dist-{run['id']}-standard"
         caches = api(f"actions/caches?key={key}")["actions_caches"]
-        matches = [c for c in caches if c["key"] == key and c["ref"] == "refs/heads/zh-hans/upstream-main"]
-        if len(matches) == 1:
+        cached = [c for c in caches if c["key"] == key and c["ref"] in readable]
+        source = "cache" if len(cached) == 1 else "artifact" if has_dist_artifact(run["id"]) else None
+        if source:
             with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
                 stream.write(f"run_id={run['id']}\n")
-            print(f"Reuse completed Gecko from {run['id']} at {run['head_sha']}; engine inputs identical")
+            print(f"Reuse completed Gecko from {run['id']} at {run['head_sha']} via {source}; engine inputs identical")
             return
+        print(f"Skip {run['id']}: Gecko dist not reachable from {os.environ.get('GITHUB_REF')} (cache on another branch, no artifact)")
     print("No compatible completed Gecko cache; perform full engine build")
 
 
