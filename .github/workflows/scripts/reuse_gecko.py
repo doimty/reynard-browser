@@ -97,6 +97,44 @@ def resolve():
     print("No compatible completed Gecko cache; perform full engine build")
 
 
+def download_artifact(artifact):
+    raw = subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact['id']}/zip"])
+    require(artifact.get("digest") == "sha256:" + hashlib.sha256(raw).hexdigest(), "Artifact digest differs: " + artifact["name"])
+    return raw
+
+
+def engine_origin(run_id, max_hops=10):
+    # A source build may itself have reused Gecko from an earlier build (its
+    # Compile Gecko jobs are then skipped). Follow each build's verified
+    # gecko-reuse-evidence back to the build that really compiled Gecko,
+    # checking every hop is a successful branch push build with identical
+    # engine inputs. Returns the run ids from the source back to the origin.
+    chain = []
+    current = str(run_id)
+    for _ in range(max_hops):
+        require(current.isdecimal() and current not in chain, "Invalid Gecko reuse chain")
+        chain.append(current)
+        run = api(f"actions/runs/{current}")
+        require((run["status"], run["conclusion"]) == ("completed", "success"), f"Chain build {current} did not succeed")
+        require(run["head_branch"] == "zh-hans/upstream-main" and run["event"] == "push", f"Chain build {current} is not a branch push build")
+        require(run["path"] == ".github/workflows/build.yml", f"Chain build {current} has unexpected workflow")
+        subprocess.run(["git", "fetch", "--depth=1", "origin", run["head_sha"]], check=True)
+        require(same_inputs(run["head_sha"]), f"Chain build {current} engine inputs differ")
+        jobs = api(f"actions/runs/{current}/jobs?per_page=100")["jobs"]
+        if any(j["conclusion"] == "success" and "Compile Gecko" in j["name"] for j in jobs):
+            print("Gecko reuse chain: " + " -> ".join(chain) + " (compiled)")
+            return chain
+        found = api(f"actions/runs/{current}/artifacts?per_page=100")["artifacts"]
+        found = [a for a in found if a["name"] == "gecko-reuse-evidence" and not a["expired"]]
+        require(len(found) == 1, f"No completed Gecko job or reuse evidence in {current}")
+        with zipfile.ZipFile(io.BytesIO(download_artifact(found[0]))) as outer:
+            evidence = json.loads(outer.read("gecko-reuse.json"))
+        require(evidence.get("identical_engine_inputs") is True and evidence.get("source_commit"), f"Incomplete reuse evidence in {current}")
+        require(evidence.get("app_commit") == run["head_sha"], f"Reuse evidence commit differs in {current}")
+        current = str(evidence.get("source_run", ""))
+    raise RuntimeError("Gecko reuse chain too long")
+
+
 def verify():
     run_id = os.environ["GECKO_SOURCE_RUN"]
     require(run_id.isdecimal(), "Invalid Gecko source run")
@@ -106,8 +144,7 @@ def verify():
     require(run["path"] == ".github/workflows/build.yml", "Unexpected source workflow")
     subprocess.run(["git", "fetch", "--depth=1", "origin", run["head_sha"]], check=True)
     require(same_inputs(run["head_sha"]), "Engine build inputs differ")
-    jobs = api(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
-    require(any(j["conclusion"] == "success" and "Compile Gecko" in j["name"] for j in jobs), "No completed Gecko job")
+    chain = engine_origin(run_id)
     artifacts = api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
     artifacts = [a for a in artifacts if a["name"] == "Reynard-TrollStore.tipa" and not a["expired"]]
     if len(artifacts) != 1:
@@ -133,8 +170,7 @@ def verify():
                 break
     require(len(artifacts) == 1, "Missing source package")
     artifact = artifacts[0]
-    raw = subprocess.check_output(["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts/{artifact['id']}/zip"])
-    require(artifact.get("digest") == "sha256:" + hashlib.sha256(raw).hexdigest(), "Source artifact digest differs")
+    raw = download_artifact(artifact)
     with zipfile.ZipFile(io.BytesIO(raw)) as outer:
         package = outer.read("Reynard-TrollStore.tipa")
     checked = {}
@@ -161,6 +197,7 @@ def verify():
         require(archive.read(prefix + "Frameworks/GeckoView.framework/Frameworks/" + module) == (dist / "bin" / module).read_bytes(), "Extension settings differ")
     evidence = {"source_run": run_id, "source_commit": run["head_sha"],
                 "app_commit": command("git", "rev-parse", "HEAD"), "identical_engine_inputs": True,
+                "reuse_chain": chain, "engine_origin_run": chain[-1],
                 "source_artifact_id": artifact["id"], "source_artifact_digest": artifact["digest"],
                 "runtime_identity": checked, "xcode_build": info["DTXcodeBuild"], "sdk_build": info["DTSDKBuild"]}
     Path(os.environ["RUNNER_TEMP"], "gecko-reuse.json").write_text(json.dumps(evidence, indent=2) + "\n")
